@@ -2015,6 +2015,24 @@ std::optional<uint64_t> ParquetReader::numberOfRows() const {
 
 std::unique_ptr<dwio::common::ColumnStatistics> ParquetReader::columnStatistics(
     uint32_t index) const {
+  return columnStatisticsWithRequestedKind(index, std::nullopt);
+}
+
+std::unique_ptr<dwio::common::ColumnStatistics>
+ParquetReader::columnStatisticsForPruning(
+    uint32_t index,
+    const Type& requestedType) const {
+  // A short decimal has BIGINT storage, but its values are not native
+  // integers. Do not use that storage kind to authorize unsigned bounds.
+  const auto requestedKind =
+      requestedType.isDecimal() ? TypeKind::UNKNOWN : requestedType.kind();
+  return columnStatisticsWithRequestedKind(index, requestedKind);
+}
+
+std::unique_ptr<dwio::common::ColumnStatistics>
+ParquetReader::columnStatisticsWithRequestedKind(
+    uint32_t index,
+    std::optional<TypeKind> requestedKind) const {
   auto node = findNode(*readerBase_->schemaWithId(), index);
   if (!node) {
     return nullptr;
@@ -2047,7 +2065,7 @@ std::unique_ptr<dwio::common::ColumnStatistics> ParquetReader::columnStatistics(
         rowGroup.numRows(),
         parquetNode.convertedType_,
         parquetNode.logicalType_,
-        parquetNode.requestedKind_);
+        requestedKind ? requestedKind : parquetNode.requestedKind_);
     builder->merge(*rowGroupStats);
   }
 
