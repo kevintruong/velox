@@ -42,6 +42,32 @@ struct ParquetRuntimeStats {
       kFooterEstimatedBytesMetric = {
           kFooterEstimatedBytes,
           RuntimeCounter::Unit::kBytes};
+
+  /// Row groups rejected by bounded Bloom range probes.
+  inline static constexpr std::pair<std::string_view, RuntimeCounter::Unit>
+      kBloomRangePrunedRowGroups = {
+          "bloomRangePrunedRowGroups",
+          RuntimeCounter::Unit::kNone};
+
+  /// Values tested by bounded Bloom range probes, including early hits.
+  inline static constexpr std::pair<std::string_view, RuntimeCounter::Unit>
+      kBloomRangeProbedValues = {
+          "bloomRangeProbedValues",
+          RuntimeCounter::Unit::kNone};
+
+  /// Row group and filter pairs whose bounds were checked in the probe pass.
+  inline static constexpr std::pair<std::string_view, RuntimeCounter::Unit>
+      kBloomRangeExaminedCandidates = {
+          "bloomRangeExaminedCandidates",
+          RuntimeCounter::Unit::kNone};
+
+  /// One per certified non-singleton that could not fit the available probes,
+  /// plus one if the pass stops with candidates remaining because it reached
+  /// the examination cap or has fewer than two split probes left.
+  inline static constexpr std::pair<std::string_view, RuntimeCounter::Unit>
+      kBloomRangeBudgetFallbacks = {
+          "bloomRangeBudgetFallbacks",
+          RuntimeCounter::Unit::kNone};
 };
 
 } // namespace facebook::velox::parquet

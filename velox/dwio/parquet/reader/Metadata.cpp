@@ -603,7 +603,7 @@ ColumnChunkMetaDataPtr::getColumnStatistics(
       requestedKind);
 }
 
-std::optional<ParquetIntegerRange>
+ParquetIntegerRangeCertificate
 ColumnChunkMetaDataPtr::integerRangeForBloomPruning(
     const Type& fileType,
     int64_t numRows,
@@ -611,71 +611,82 @@ ColumnChunkMetaDataPtr::integerRangeForBloomPruning(
     const std::optional<thrift::LogicalType>& logicalType,
     TypeKind requestedKind) const {
   if (numRows <= 0 || !hasStatistics()) {
-    return std::nullopt;
+    return {};
   }
+  const ParquetIntegerRangeCertificate invalid{std::nullopt, false};
   const auto& metadata = *thriftColumnChunkPtr(ptr_)->meta_data();
   const auto physicalType = *metadata.type();
   if (physicalType != thrift::Type::INT32 &&
       physicalType != thrift::Type::INT64) {
-    return std::nullopt;
+    return invalid;
   }
   const bool isInt64 = physicalType == thrift::Type::INT64;
+
+  const auto& stats = *metadata.statistics();
+  const auto nullCount = stats.null_count().to_optional();
+  const auto minBytes = stats.min_value() ? stats.min_value() : stats.min();
+  const auto maxBytes = stats.max_value() ? stats.max_value() : stats.max();
+  const auto width = isInt64 ? sizeof(int64_t) : sizeof(int32_t);
+  // Check the encoded widths before the existing statistics decoder can read
+  // them. A missing bound can still support one-sided pruning.
+  if ((nullCount && (*nullCount < 0 || *nullCount > numRows)) ||
+      (minBytes && minBytes->size() != width) ||
+      (maxBytes && maxBytes->size() != width)) {
+    return invalid;
+  }
+
   // The reader supports only BIGINT among the integer projections of INT64.
-  if (isInt64 && requestedKind != TypeKind::BIGINT) {
-    return std::nullopt;
+  if (nullCount == numRows || !integerBoundsFit(0, 0, requestedKind) ||
+      (isInt64 && requestedKind != TypeKind::BIGINT)) {
+    return {};
   }
 
   auto annotation = convertedType;
   if (logicalType) {
     annotation = integerConvertedType(*logicalType);
-    if (!annotation || (convertedType && convertedType != annotation)) {
-      return std::nullopt;
+    if (!annotation) {
+      return {};
+    }
+    if (convertedType && convertedType != annotation) {
+      return invalid;
     }
   }
   const auto physicalKind = isInt64 ? TypeKind::BIGINT : TypeKind::INTEGER;
   const auto declaredKind =
       annotation ? bloomIntegerAnnotationKind(*annotation) : physicalKind;
-  if (declaredKind == TypeKind::INVALID ||
-      (declaredKind == TypeKind::BIGINT) != isInt64) {
-    return std::nullopt;
+  if (declaredKind == TypeKind::INVALID) {
+    return {};
+  }
+  if ((declaredKind == TypeKind::BIGINT) != isInt64) {
+    return invalid;
   }
   // With only a logical annotation the reader can use the physical type.
   if (fileType.kind() != declaredKind &&
       (convertedType || fileType.kind() != physicalKind)) {
-    return std::nullopt;
+    return {};
   }
   if (!createScalarType(fileType.kind())->equivalent(fileType)) {
-    return std::nullopt;
-  }
-
-  const auto& stats = *metadata.statistics();
-  const auto nullCount = stats.null_count().to_optional();
-  if (nullCount && (*nullCount < 0 || *nullCount >= numRows)) {
-    return std::nullopt;
+    return {};
   }
 
   // Legacy signed ordering agrees with unsigned ordering for the supported
   // unsigned types, whose entire declared domains fit in signed INT32.
-  const auto minBytes = stats.min_value() ? stats.min_value() : stats.min();
-  const auto maxBytes = stats.max_value() ? stats.max_value() : stats.max();
-  const auto width = isInt64 ? sizeof(int64_t) : sizeof(int32_t);
-  if (!minBytes || !maxBytes || minBytes->size() != width ||
-      maxBytes->size() != width) {
-    return std::nullopt;
-  }
   const auto unsignedMax = narrowUnsignedMax(annotation, std::nullopt);
-  const auto min = unsignedMax
-      ? decodeNarrowUnsignedBound(minBytes.to_optional(), *unsignedMax)
-      : decodeInt64Stat(*minBytes);
-  const auto max = unsignedMax
-      ? decodeNarrowUnsignedBound(maxBytes.to_optional(), *unsignedMax)
-      : decodeInt64Stat(*maxBytes);
-  if (!min || !max || *min > *max ||
-      (!unsignedMax && !integerBoundsFit(*min, *max, declaredKind)) ||
-      !integerBoundsFit(*min, *max, requestedKind)) {
-    return std::nullopt;
+  const auto min = minBytes ? decodeInt64Stat(*minBytes) : std::nullopt;
+  const auto max = maxBytes ? decodeInt64Stat(*maxBytes) : std::nullopt;
+  const auto fitsDeclaredType = [&](std::optional<int64_t> value) {
+    return !value ||
+        (unsignedMax ? *value >= 0 && *value <= *unsignedMax
+                     : integerBoundsFit(*value, *value, declaredKind));
+  };
+  if (!fitsDeclaredType(min) || !fitsDeclaredType(max) ||
+      (min && max && *min > *max)) {
+    return invalid;
   }
-  return ParquetIntegerRange{*min, *max, !nullCount || *nullCount > 0};
+  if (!min || !max || !integerBoundsFit(*min, *max, requestedKind)) {
+    return {};
+  }
+  return {ParquetIntegerRange{*min, *max, nullCount != 0}};
 }
 
 std::string ColumnChunkMetaDataPtr::getColumnMetadataStatsMinValue() {

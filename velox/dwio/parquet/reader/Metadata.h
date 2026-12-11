@@ -28,6 +28,13 @@ struct ParquetIntegerRange {
   bool mayHaveNull;
 };
 
+struct ParquetIntegerRangeCertificate {
+  std::optional<ParquetIntegerRange> range;
+  // Missing or unsupported bounds can still use existing statistics paths.
+  // Malformed statistics must be kept away from those paths as well.
+  bool canUseStatistics{true};
+};
+
 /// ColumnChunkMetaDataPtr is a proxy around pointer to thrift::ColumnChunk.
 class ColumnChunkMetaDataPtr {
  public:
@@ -65,9 +72,9 @@ class ColumnChunkMetaDataPtr {
       const std::optional<thrift::LogicalType>& logicalType = std::nullopt,
       std::optional<TypeKind> requestedKind = std::nullopt);
 
-  /// Return both bounds when they are valid in the projected integer domain.
-  /// An absent null count is treated as potentially containing nulls.
-  std::optional<ParquetIntegerRange> integerRangeForBloomPruning(
+  /// Preflight statistics and certify both bounds in the projected integer
+  /// domain. An absent null count is treated as potentially containing nulls.
+  ParquetIntegerRangeCertificate integerRangeForBloomPruning(
       const Type& fileType,
       int64_t numRows,
       std::optional<thrift::ConvertedType> convertedType,

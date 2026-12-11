@@ -1685,6 +1685,7 @@ class ParquetRowReader::Impl {
     columnReader_->setIsTopLevel();
 
     filterRowGroups();
+    parquetStatsContext_.addBloomRangeStatsTo(splitStats_);
     if (!rowGroupIds_.empty()) {
       // schedule prefetch of first row group right after reading the metadata.
       // This is usually on a split preload thread before the split goes to
@@ -1740,6 +1741,9 @@ class ParquetRowReader::Impl {
     if (auto& metadataFilter = options_.metadataFilter()) {
       metadataFilter->eval(res.metadataFilterResults, res.filterResult);
     }
+    // Probe only the groups that survived all cheap metadata checks.
+    parquetStatsContext_.pruneBloomRanges(
+        res.filterResult.data(), res.totalCount);
 
     uint64_t rowNumber = 0;
     size_t freedThriftSize = 0;

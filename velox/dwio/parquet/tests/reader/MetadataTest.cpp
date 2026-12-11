@@ -86,28 +86,37 @@ TEST(MetadataTest, integerRangeSignedPhysicalWidths) {
   const ColumnChunkMetaDataPtr int32Range(&int32Column);
   const ColumnChunkMetaDataPtr int64Range(&int64Column);
   expectIntegerRange(
-      int32Range.integerRangeForBloomPruning(
-          *INTEGER(), 2, std::nullopt, std::nullopt, TypeKind::BIGINT),
+      int32Range
+          .integerRangeForBloomPruning(
+              *INTEGER(), 2, std::nullopt, std::nullopt, TypeKind::BIGINT)
+          .range,
       int32Min,
       int32Max);
   expectIntegerRange(
-      int64Range.integerRangeForBloomPruning(
-          *BIGINT(),
-          2,
-          thrift::ConvertedType::INT_64,
-          integerAnnotation(64, true),
-          TypeKind::BIGINT),
+      int64Range
+          .integerRangeForBloomPruning(
+              *BIGINT(),
+              2,
+              thrift::ConvertedType::INT_64,
+              integerAnnotation(64, true),
+              TypeKind::BIGINT)
+          .range,
       int64Min,
       int64Max);
-  EXPECT_FALSE(int32Range.integerRangeForBloomPruning(
-      *INTEGER(), 2, std::nullopt, std::nullopt, TypeKind::SMALLINT));
+  EXPECT_FALSE(
+      int32Range
+          .integerRangeForBloomPruning(
+              *INTEGER(), 2, std::nullopt, std::nullopt, TypeKind::SMALLINT)
+          .range);
 
   auto& stats = *int32Column.meta_data()->statistics();
   stats.min_value() = integerStat<int32_t>(-129);
   stats.max_value() = integerStat<int32_t>(128);
   expectIntegerRange(
-      int32Range.integerRangeForBloomPruning(
-          *INTEGER(), 2, std::nullopt, std::nullopt, TypeKind::SMALLINT),
+      int32Range
+          .integerRangeForBloomPruning(
+              *INTEGER(), 2, std::nullopt, std::nullopt, TypeKind::SMALLINT)
+          .range,
       -129,
       128);
 }
@@ -136,32 +145,42 @@ TEST(MetadataTest, integerRangeHonorsSignedAnnotations) {
     auto column = integerColumn(thrift::Type::INT32, min, max);
     const ColumnChunkMetaDataPtr metadata(&column);
     expectIntegerRange(
-        metadata.integerRangeForBloomPruning(
-            *fileType,
-            2,
-            converted,
-            integerAnnotation(width, true),
-            TypeKind::BIGINT),
+        metadata
+            .integerRangeForBloomPruning(
+                *fileType,
+                2,
+                converted,
+                integerAnnotation(width, true),
+                TypeKind::BIGINT)
+            .range,
         min,
         max);
     expectIntegerRange(
-        metadata.integerRangeForBloomPruning(
-            *INTEGER(),
-            2,
-            std::nullopt,
-            integerAnnotation(width, true),
-            TypeKind::BIGINT),
+        metadata
+            .integerRangeForBloomPruning(
+                *INTEGER(),
+                2,
+                std::nullopt,
+                integerAnnotation(width, true),
+                TypeKind::BIGINT)
+            .range,
         min,
         max);
     if (width < 32) {
       auto& stats = *column.meta_data()->statistics();
       stats.min_value() = integerStat(min - 1);
-      EXPECT_FALSE(metadata.integerRangeForBloomPruning(
-          *fileType, 2, converted, std::nullopt, TypeKind::BIGINT));
+      EXPECT_FALSE(
+          metadata
+              .integerRangeForBloomPruning(
+                  *fileType, 2, converted, std::nullopt, TypeKind::BIGINT)
+              .range);
       stats.min_value() = integerStat(min);
       stats.max_value() = integerStat(max + 1);
-      EXPECT_FALSE(metadata.integerRangeForBloomPruning(
-          *fileType, 2, converted, std::nullopt, TypeKind::BIGINT));
+      EXPECT_FALSE(
+          metadata
+              .integerRangeForBloomPruning(
+                  *fileType, 2, converted, std::nullopt, TypeKind::BIGINT)
+              .range);
     }
   }
 }
@@ -185,24 +204,32 @@ TEST(MetadataTest, integerRangeUnsignedProjection) {
     auto column = integerColumn(thrift::Type::INT32, signedMax - 1, signedMax);
     const ColumnChunkMetaDataPtr metadata(&column);
     expectIntegerRange(
-        metadata.integerRangeForBloomPruning(
-            *fileType, 2, converted, std::nullopt, fileType->kind()),
+        metadata
+            .integerRangeForBloomPruning(
+                *fileType, 2, converted, std::nullopt, fileType->kind())
+            .range,
         signedMax - 1,
         signedMax);
 
     auto& stats = *column.meta_data()->statistics();
     stats.max_value() = integerStat(signedMax + 1);
-    EXPECT_FALSE(metadata.integerRangeForBloomPruning(
-        *fileType, 2, converted, logicalType, fileType->kind()));
+    EXPECT_FALSE(metadata
+                     .integerRangeForBloomPruning(
+                         *fileType, 2, converted, logicalType, fileType->kind())
+                     .range);
     stats.max_value() = integerStat(unsignedMax);
     expectIntegerRange(
-        metadata.integerRangeForBloomPruning(
-            *fileType, 2, converted, logicalType, TypeKind::INTEGER),
+        metadata
+            .integerRangeForBloomPruning(
+                *fileType, 2, converted, logicalType, TypeKind::INTEGER)
+            .range,
         signedMax - 1,
         unsignedMax);
     expectIntegerRange(
-        metadata.integerRangeForBloomPruning(
-            *INTEGER(), 2, std::nullopt, logicalType, TypeKind::INTEGER),
+        metadata
+            .integerRangeForBloomPruning(
+                *INTEGER(), 2, std::nullopt, logicalType, TypeKind::INTEGER)
+            .range,
         signedMax - 1,
         unsignedMax);
     stats.min() = *stats.min_value();
@@ -210,21 +237,32 @@ TEST(MetadataTest, integerRangeUnsignedProjection) {
     stats.min_value().reset();
     stats.max_value().reset();
     expectIntegerRange(
-        metadata.integerRangeForBloomPruning(
-            *fileType, 2, converted, std::nullopt, TypeKind::BIGINT),
+        metadata
+            .integerRangeForBloomPruning(
+                *fileType, 2, converted, std::nullopt, TypeKind::BIGINT)
+            .range,
         signedMax - 1,
         unsignedMax);
     stats.max_value() = integerStat<int64_t>(unsignedMax);
-    EXPECT_FALSE(metadata.integerRangeForBloomPruning(
-        *fileType, 2, converted, logicalType, TypeKind::INTEGER));
+    EXPECT_FALSE(
+        metadata
+            .integerRangeForBloomPruning(
+                *fileType, 2, converted, logicalType, TypeKind::INTEGER)
+            .range);
     stats.min_value() = integerStat<int32_t>(-1);
     stats.max_value() = integerStat(unsignedMax);
-    EXPECT_FALSE(metadata.integerRangeForBloomPruning(
-        *fileType, 2, converted, logicalType, TypeKind::INTEGER));
+    EXPECT_FALSE(
+        metadata
+            .integerRangeForBloomPruning(
+                *fileType, 2, converted, logicalType, TypeKind::INTEGER)
+            .range);
     stats.min_value() = integerStat<int32_t>(0);
     stats.max_value() = integerStat(unsignedMax + 1);
-    EXPECT_FALSE(metadata.integerRangeForBloomPruning(
-        *fileType, 2, converted, logicalType, TypeKind::INTEGER));
+    EXPECT_FALSE(
+        metadata
+            .integerRangeForBloomPruning(
+                *fileType, 2, converted, logicalType, TypeKind::INTEGER)
+            .range);
   }
 }
 
@@ -232,12 +270,14 @@ TEST(MetadataTest, integerRangePrefersModernBoundsToLegacyBounds) {
   auto column = integerColumn(thrift::Type::INT32, int32_t{-12}, int32_t{13});
   const ColumnChunkMetaDataPtr metadata(&column);
   auto range = [&]() {
-    return metadata.integerRangeForBloomPruning(
-        *TINYINT(),
-        2,
-        thrift::ConvertedType::INT_8,
-        std::nullopt,
-        TypeKind::TINYINT);
+    return metadata
+        .integerRangeForBloomPruning(
+            *TINYINT(),
+            2,
+            thrift::ConvertedType::INT_8,
+            std::nullopt,
+            TypeKind::TINYINT)
+        .range;
   };
   auto& stats = *column.meta_data()->statistics();
   stats.min() = integerStat<int32_t>(-20);
@@ -260,8 +300,10 @@ TEST(MetadataTest, integerRangeRejectsMissingMalformedOrReversedBounds) {
   thrift::ColumnChunk column;
   const ColumnChunkMetaDataPtr metadata(&column);
   auto range = [&]() {
-    return metadata.integerRangeForBloomPruning(
-        *BIGINT(), 2, std::nullopt, std::nullopt, TypeKind::BIGINT);
+    return metadata
+        .integerRangeForBloomPruning(
+            *BIGINT(), 2, std::nullopt, std::nullopt, TypeKind::BIGINT)
+        .range;
   };
   EXPECT_FALSE(range());
   column.meta_data().ensure().type() = thrift::Type::INT64;
@@ -287,8 +329,9 @@ TEST(MetadataTest, integerRangeRejectsUnsupportedOrConflictingTypes) {
                    std::optional<thrift::ConvertedType> converted,
                    const std::optional<thrift::LogicalType>& logical,
                    TypeKind requested = TypeKind::BIGINT) {
-    return metadata.integerRangeForBloomPruning(
-        fileType, 2, converted, logical, requested);
+    return metadata
+        .integerRangeForBloomPruning(fileType, 2, converted, logical, requested)
+        .range;
   };
   EXPECT_FALSE(range(
       *TINYINT(), thrift::ConvertedType::INT_8, integerAnnotation(8, false)));
@@ -314,8 +357,10 @@ TEST(MetadataTest, integerRangeValidatesNullCount) {
   auto column = integerColumn(thrift::Type::INT32, int32_t{0}, int32_t{1});
   const ColumnChunkMetaDataPtr metadata(&column);
   auto range = [&](int64_t numRows) {
-    return metadata.integerRangeForBloomPruning(
-        *INTEGER(), numRows, std::nullopt, std::nullopt, TypeKind::INTEGER);
+    return metadata
+        .integerRangeForBloomPruning(
+            *INTEGER(), numRows, std::nullopt, std::nullopt, TypeKind::INTEGER)
+        .range;
   };
   auto& stats = *column.meta_data()->statistics();
   EXPECT_FALSE(range(0));
