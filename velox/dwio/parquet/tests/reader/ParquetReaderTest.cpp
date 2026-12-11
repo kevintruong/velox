@@ -1223,6 +1223,113 @@ TEST_F(ParquetReaderTest, parseUnsignedInt5) {
   assertReadWithExpected("uint.parquet", rowType, expected);
 }
 
+TEST_F(ParquetReaderTest, unsignedInt32StatisticsOnWidening) {
+  namespace parquet_arrow = facebook::velox::parquet::arrow;
+  using parquet_arrow::ConvertedType;
+  using parquet_arrow::Repetition;
+  using parquet_arrow::schema::GroupNode;
+  using parquet_arrow::schema::PrimitiveNode;
+
+  struct TestCase {
+    ConvertedType::type annotation;
+    int32_t value;
+    TypePtr narrowType;
+  };
+  for (const auto& [annotation, value, narrowType] :
+       {TestCase{ConvertedType::kUint8, 255, TINYINT()},
+        TestCase{ConvertedType::kUint16, 65535, SMALLINT()}}) {
+    SCOPED_TRACE(value);
+    const auto schema = std::static_pointer_cast<GroupNode>(GroupNode::make(
+        "schema",
+        Repetition::kRequired,
+        {PrimitiveNode::make(
+            "key",
+            Repetition::kRequired,
+            parquet_arrow::Type::kInt32,
+            annotation)}));
+    auto sink = parquet_arrow::createOutputStream();
+    auto writer = parquet_arrow::ParquetFileWriter::open(sink, schema);
+    static_cast<parquet_arrow::Int32Writer*>(
+        writer->appendRowGroup()->nextColumn())
+        ->writeBatch(1, nullptr, nullptr, &value);
+    writer->close();
+    PARQUET_ASSIGN_OR_THROW(auto data, sink->Finish());
+
+    auto makeReader = [&](const RowTypePtr& rowType) {
+      auto readerOptions = makeDefaultReaderOptions();
+      readerOptions.setFileSchema(rowType);
+      auto file = std::make_shared<InMemoryReadFile>(data->ToString());
+      auto input = std::make_unique<BufferedInput>(
+          file, FileIoContext{.pool = &readerOptions.memoryPool()});
+      return ParquetReader(std::move(input), readerOptions);
+    };
+
+    const auto wideType = ROW({"key"}, {BIGINT()});
+    auto reader = makeReader(wideType);
+    ASSERT_EQ(reader.fileMetaData().numRowGroups(), 1);
+    const auto& column =
+        static_cast<const ParquetTypeWithId&>(*reader.typeWithId()->childAt(0));
+    const auto expectBounds = [&](const auto& stats) {
+      const auto* integerStats =
+          dynamic_cast<const IntegerColumnStatistics*>(stats.get());
+      ASSERT_NE(integerStats, nullptr);
+      EXPECT_EQ(integerStats->getMinimum(), value);
+      EXPECT_EQ(integerStats->getMaximum(), value);
+    };
+    expectBounds(reader.columnStatistics(column.id()));
+
+    auto group = reader.fileMetaData().rowGroup(0);
+    auto chunk = group.columnChunk(0);
+    ASSERT_TRUE(column.logicalType_.has_value());
+    ASSERT_TRUE(column.convertedType_.has_value());
+    expectBounds(chunk.getColumnStatistics(
+        narrowType,
+        group.numRows(),
+        std::nullopt,
+        column.logicalType_,
+        TypeKind::BIGINT));
+    expectBounds(chunk.getColumnStatistics(
+        narrowType,
+        group.numRows(),
+        column.convertedType_,
+        std::nullopt,
+        TypeKind::BIGINT));
+
+    auto bloom = std::make_shared<BigintValuesUsingBloomFilter>(1, false);
+    bloom->insert(value);
+    ASSERT_FALSE(bloom->testInt64(-1));
+    const auto expected =
+        makeNamedRowVector("key", makeFlatVector<int64_t>({value}));
+    for (const FilterPtr& filter :
+         {FilterPtr(std::make_shared<BigintRange>(value, value, false)),
+          FilterPtr(bloom)}) {
+      SCOPED_TRACE(filter->kindName());
+      auto filterReader = makeReader(wideType);
+      auto scanSpec = makeScanSpec(wideType);
+      scanSpec->childByName("key")->setFilter(filter);
+      EXPECT_TRUE(common::testFilters(*scanSpec, filterReader));
+      auto options = makeRowReaderOpts(wideType);
+      options.setScanSpec(scanSpec);
+      auto rowReader = filterReader.createRowReader(options);
+      assertReadWithReaderAndExpected(
+          wideType, *rowReader, expected, *leafPool_);
+      dwio::common::RuntimeStats runtimeStats;
+      rowReader->updateRuntimeStats(runtimeStats);
+      EXPECT_EQ(runtimeStats.skippedStrides, 0);
+      EXPECT_EQ(runtimeStats.processedStrides, 1);
+    }
+
+    auto narrowReader = makeReader(ROW({"key"}, {narrowType}));
+    auto narrowStats = narrowReader.columnStatistics(
+        narrowReader.typeWithId()->childAt(0)->id());
+    auto* narrowIntegers =
+        dynamic_cast<IntegerColumnStatistics*>(narrowStats.get());
+    ASSERT_NE(narrowIntegers, nullptr);
+    EXPECT_FALSE(narrowIntegers->getMinimum().has_value());
+    EXPECT_FALSE(narrowIntegers->getMaximum().has_value());
+  }
+}
+
 TEST_F(ParquetReaderTest, parseDate) {
   // date.parquet holds a single column (date: DATE) and
   // 25 rows.

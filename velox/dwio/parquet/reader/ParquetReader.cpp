@@ -1116,7 +1116,10 @@ std::unique_ptr<ParquetTypeWithId> ReaderBase::getParquetColumnInfo(
         isRepeated,
         precision,
         scale,
-        typeLength);
+        typeLength,
+        requestedType && !requestedType->isDecimal()
+            ? std::optional(requestedType->kind())
+            : std::nullopt);
 
     if (apache::thrift::can_throw(*schemaElement.repetition_type()) ==
         thrift::FieldRepetitionType::REPEATED) {
@@ -2043,7 +2046,8 @@ std::unique_ptr<dwio::common::ColumnStatistics> ParquetReader::columnStatistics(
         parquetNode.type(),
         rowGroup.numRows(),
         parquetNode.convertedType_,
-        parquetNode.logicalType_);
+        parquetNode.logicalType_,
+        parquetNode.requestedKind_);
     builder->merge(*rowGroupStats);
   }
 
