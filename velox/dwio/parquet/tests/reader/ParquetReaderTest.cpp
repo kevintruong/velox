@@ -3519,6 +3519,54 @@ TEST_F(ParquetReaderTest, timestampRowGroupPruning) {
       *reader, rowType, std::move(filters), expected);
 }
 
+TEST_F(ParquetReaderTest, bloomFilterPrunesSingletonRowGroups) {
+  auto filter = std::make_unique<BigintValuesUsingBloomFilter>(1, false);
+  filter->insert(0);
+  std::vector<int64_t> misses;
+  for (int64_t key : {1, 2, 3, 4, 5, 6}) {
+    if (!filter->testInt64(key)) {
+      misses.push_back(key);
+    }
+  }
+  ASSERT_GE(misses.size(), 2);
+
+  const auto singletonMiss = makeNamedRowVector(
+      "key", makeFlatVector<int64_t>({misses[0], misses[0], misses[0]}));
+  const auto widerMiss = makeNamedRowVector(
+      "key", makeFlatVector<int64_t>({misses[0], misses[1], misses[0]}));
+  const auto singletonHit =
+      makeNamedRowVector("key", makeFlatVector<int64_t>({0, 0, 0}));
+
+  dwio::common::WriterOptions writerOptions;
+  writerOptions.memoryPool = rootPool_.get();
+  writerOptions.flushPolicyFactory = []() {
+    return std::make_unique<parquet::LambdaFlushPolicy>(
+        /*rowsInRowGroup=*/3,
+        /*bytesInRowGroup=*/1'024 * 1'024,
+        []() { return false; });
+  };
+  auto* sink = write(
+      {singletonMiss, widerMiss, singletonHit},
+      writerOptions,
+      ParquetWriterOptions{});
+  auto reader = createReaderInMemory(*sink);
+  ASSERT_EQ(reader->fileMetaData().numRowGroups(), 3);
+
+  const auto rowType = singletonHit->rowType();
+  auto scanSpec = makeScanSpec(rowType);
+  scanSpec->childByName("key")->setFilter(std::move(filter));
+  auto options = makeRowReaderOpts(rowType);
+  options.setScanSpec(scanSpec);
+  auto rowReader = reader->createRowReader(options);
+  assertReadWithReaderAndExpected(
+      rowType, *rowReader, singletonHit, *leafPool_);
+
+  dwio::common::RuntimeStats stats;
+  rowReader->updateRuntimeStats(stats);
+  EXPECT_EQ(stats.skippedStrides, 1);
+  EXPECT_EQ(stats.processedStrides, 2);
+}
+
 TEST_F(ParquetReaderTest, readTimeMillis) {
   // Write TIME data using the parquet writer.
   // The writer exports Velox TIME as Arrow time32 with milliseconds unit,
