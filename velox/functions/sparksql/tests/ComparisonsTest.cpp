@@ -431,6 +431,10 @@ TEST_F(ComparisonsTest, simpleCaseUsesSparkEquality) {
   auto result =
       evaluate("case c0 when c1 then 1 when c2 then 2 else 0 end", input);
   velox::test::assertEqualVectors(makeFlatVector<int64_t>({1, 2, 0}), result);
+
+  auto singleWhen = evaluate("case c0 when c1 then 1 else 0 end", input);
+  velox::test::assertEqualVectors(
+      makeFlatVector<int64_t>({1, 0, 0}), singleWhen);
 }
 
 TEST_F(ComparisonsTest, between) {
