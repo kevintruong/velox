@@ -19,6 +19,7 @@
 
 #include <thrift/lib/cpp2/FieldRef.h>
 #include <limits>
+#include <utility>
 
 namespace facebook::velox::parquet {
 
@@ -156,6 +157,62 @@ size_t fileMetadataSize(const thrift::FileMetaData& metadata) {
     totalSize += heapStringSize(*metadata.footer_signing_key_metadata());
   }
   return totalSize;
+}
+
+// Normalize the logical annotation so it can be compared to the converted type.
+std::optional<thrift::ConvertedType> integerConvertedType(
+    const thrift::LogicalType& logicalType) {
+  if (logicalType.getType() != thrift::LogicalType::Type::INTEGER) {
+    return std::nullopt;
+  }
+  const auto& integer = *logicalType.INTEGER();
+  const bool isSigned = *integer.isSigned();
+  using ConvertedType = thrift::ConvertedType;
+  switch (*integer.bitWidth()) {
+    case 8:
+      return isSigned ? ConvertedType::INT_8 : ConvertedType::UINT_8;
+    case 16:
+      return isSigned ? ConvertedType::INT_16 : ConvertedType::UINT_16;
+    case 32:
+      return isSigned ? ConvertedType::INT_32 : ConvertedType::UINT_32;
+    case 64:
+      return isSigned ? ConvertedType::INT_64 : ConvertedType::UINT_64;
+    default:
+      return std::nullopt;
+  }
+}
+
+TypeKind bloomIntegerAnnotationKind(thrift::ConvertedType annotation) {
+  using ConvertedType = thrift::ConvertedType;
+  switch (annotation) {
+    case ConvertedType::INT_8:
+    case ConvertedType::UINT_8:
+      return TypeKind::TINYINT;
+    case ConvertedType::INT_16:
+    case ConvertedType::UINT_16:
+      return TypeKind::SMALLINT;
+    case ConvertedType::INT_32:
+      return TypeKind::INTEGER;
+    case ConvertedType::INT_64:
+      return TypeKind::BIGINT;
+    default:
+      return TypeKind::INVALID;
+  }
+}
+
+bool integerBoundsFit(int64_t min, int64_t max, TypeKind kind) {
+  switch (kind) {
+    case TypeKind::TINYINT:
+      return std::in_range<int8_t>(min) && std::in_range<int8_t>(max);
+    case TypeKind::SMALLINT:
+      return std::in_range<int16_t>(min) && std::in_range<int16_t>(max);
+    case TypeKind::INTEGER:
+      return std::in_range<int32_t>(min) && std::in_range<int32_t>(max);
+    case TypeKind::BIGINT:
+      return true;
+    default:
+      return false;
+  }
 }
 
 } // namespace
@@ -544,6 +601,81 @@ ColumnChunkMetaDataPtr::getColumnStatistics(
       convertedType,
       logicalType,
       requestedKind);
+}
+
+std::optional<ParquetIntegerRange>
+ColumnChunkMetaDataPtr::integerRangeForBloomPruning(
+    const Type& fileType,
+    int64_t numRows,
+    std::optional<thrift::ConvertedType> convertedType,
+    const std::optional<thrift::LogicalType>& logicalType,
+    TypeKind requestedKind) const {
+  if (numRows <= 0 || !hasStatistics()) {
+    return std::nullopt;
+  }
+  const auto& metadata = *thriftColumnChunkPtr(ptr_)->meta_data();
+  const auto physicalType = *metadata.type();
+  if (physicalType != thrift::Type::INT32 &&
+      physicalType != thrift::Type::INT64) {
+    return std::nullopt;
+  }
+  const bool isInt64 = physicalType == thrift::Type::INT64;
+  // The reader supports only BIGINT among the integer projections of INT64.
+  if (isInt64 && requestedKind != TypeKind::BIGINT) {
+    return std::nullopt;
+  }
+
+  auto annotation = convertedType;
+  if (logicalType) {
+    annotation = integerConvertedType(*logicalType);
+    if (!annotation || (convertedType && convertedType != annotation)) {
+      return std::nullopt;
+    }
+  }
+  const auto physicalKind = isInt64 ? TypeKind::BIGINT : TypeKind::INTEGER;
+  const auto declaredKind =
+      annotation ? bloomIntegerAnnotationKind(*annotation) : physicalKind;
+  if (declaredKind == TypeKind::INVALID ||
+      (declaredKind == TypeKind::BIGINT) != isInt64) {
+    return std::nullopt;
+  }
+  // With only a logical annotation the reader can use the physical type.
+  if (fileType.kind() != declaredKind &&
+      (convertedType || fileType.kind() != physicalKind)) {
+    return std::nullopt;
+  }
+  if (!createScalarType(fileType.kind())->equivalent(fileType)) {
+    return std::nullopt;
+  }
+
+  const auto& stats = *metadata.statistics();
+  const auto nullCount = stats.null_count().to_optional();
+  if (nullCount && (*nullCount < 0 || *nullCount >= numRows)) {
+    return std::nullopt;
+  }
+
+  // Legacy signed ordering agrees with unsigned ordering for the supported
+  // unsigned types, whose entire declared domains fit in signed INT32.
+  const auto minBytes = stats.min_value() ? stats.min_value() : stats.min();
+  const auto maxBytes = stats.max_value() ? stats.max_value() : stats.max();
+  const auto width = isInt64 ? sizeof(int64_t) : sizeof(int32_t);
+  if (!minBytes || !maxBytes || minBytes->size() != width ||
+      maxBytes->size() != width) {
+    return std::nullopt;
+  }
+  const auto unsignedMax = narrowUnsignedMax(annotation, std::nullopt);
+  const auto min = unsignedMax
+      ? decodeNarrowUnsignedBound(minBytes.to_optional(), *unsignedMax)
+      : decodeInt64Stat(*minBytes);
+  const auto max = unsignedMax
+      ? decodeNarrowUnsignedBound(maxBytes.to_optional(), *unsignedMax)
+      : decodeInt64Stat(*maxBytes);
+  if (!min || !max || *min > *max ||
+      (!unsignedMax && !integerBoundsFit(*min, *max, declaredKind)) ||
+      !integerBoundsFit(*min, *max, requestedKind)) {
+    return std::nullopt;
+  }
+  return ParquetIntegerRange{*min, *max, !nullCount || *nullCount > 0};
 }
 
 std::string ColumnChunkMetaDataPtr::getColumnMetadataStatsMinValue() {

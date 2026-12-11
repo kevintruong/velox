@@ -22,6 +22,12 @@
 
 namespace facebook::velox::parquet {
 
+struct ParquetIntegerRange {
+  int64_t min;
+  int64_t max;
+  bool mayHaveNull;
+};
+
 /// ColumnChunkMetaDataPtr is a proxy around pointer to thrift::ColumnChunk.
 class ColumnChunkMetaDataPtr {
  public:
@@ -58,6 +64,15 @@ class ColumnChunkMetaDataPtr {
       std::optional<thrift::ConvertedType> convertedType = std::nullopt,
       const std::optional<thrift::LogicalType>& logicalType = std::nullopt,
       std::optional<TypeKind> requestedKind = std::nullopt);
+
+  /// Return both bounds when they are valid in the projected integer domain.
+  /// An absent null count is treated as potentially containing nulls.
+  std::optional<ParquetIntegerRange> integerRangeForBloomPruning(
+      const Type& fileType,
+      int64_t numRows,
+      std::optional<thrift::ConvertedType> convertedType,
+      const std::optional<thrift::LogicalType>& logicalType,
+      TypeKind requestedKind) const;
 
   /// Return the Column Metadata Statistics Min Value
   std::string getColumnMetadataStatsMinValue();
