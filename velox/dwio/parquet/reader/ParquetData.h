@@ -30,6 +30,8 @@ class BufferedInput;
 
 namespace facebook::velox::parquet {
 
+struct ParquetStatsContext;
+
 class ParquetParams : public dwio::common::FormatParams {
  public:
   ParquetParams(
@@ -98,6 +100,10 @@ class ParquetData : public dwio::common::FormatData {
       uint64_t rowsPerRowGroup,
       const dwio::common::StatsContext& writerContext,
       FilterRowGroupsResult&) override;
+
+  void setRequestedIntegerKind(TypeKind kind) {
+    requestedIntegerKind_ = kind;
+  }
 
   PageReader* reader() const {
     return reader_.get();
@@ -224,9 +230,27 @@ class ParquetData : public dwio::common::FormatData {
   std::pair<int64_t, int64_t> getRowGroupRegion(uint32_t index) const;
 
  private:
+  friend struct ParquetStatsContext;
+
   /// True if 'filter' may have hits for the column of 'this' according to the
   /// stats in 'rowGroup'.
-  bool rowGroupMatches(uint32_t rowGroupId, const common::Filter* filter);
+  bool rowGroupMatches(
+      uint32_t rowGroupId,
+      const common::Filter* filter,
+      bool preflightBloomStats = false);
+
+  ParquetIntegerRangeCertificate certifyBloomRange(
+      const ColumnChunkMetaDataPtr& chunk,
+      int64_t numRows) const;
+
+  bool rowGroupMayMatchBloomRange(
+      int32_t rowGroupId,
+      const common::BigintValuesUsingBloomFilter& filter,
+      ParquetStatsContext& context,
+      uint32_t& groupProbesRemaining) const;
+
+  // From the column reader's projection, for row-group statistics pruning.
+  std::optional<TypeKind> requestedIntegerKind_;
 
  protected:
   memory::MemoryPool& pool_;

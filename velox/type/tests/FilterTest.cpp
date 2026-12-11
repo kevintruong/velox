@@ -843,6 +843,109 @@ TEST(FilterTest, bigintValuesUsingBloomFilter) {
   ASSERT_TRUE(nullAllowedClone->clone(false)->testingEquals(filter));
 }
 
+TEST(FilterTest, bloomFilterSingletonRange) {
+  BigintValuesUsingBloomFilter filter(4, /*nullAllowed=*/false);
+  EXPECT_FALSE(filter.testInt64Range(INT64_MIN, INT64_MIN, /*hasNull=*/false));
+  EXPECT_FALSE(filter.testInt64Range(INT64_MIN, INT64_MIN, /*hasNull=*/true));
+  EXPECT_TRUE(filter.testInt64Range(INT64_MIN, INT64_MAX, /*hasNull=*/false));
+  EXPECT_TRUE(filter.testInt64Range(INT64_MAX, INT64_MIN, /*hasNull=*/false));
+
+  auto nullAllowed = filter.clone(true);
+  EXPECT_FALSE(
+      nullAllowed->testInt64Range(INT64_MIN, INT64_MIN, /*hasNull=*/false));
+  EXPECT_TRUE(
+      nullAllowed->testInt64Range(INT64_MIN, INT64_MIN, /*hasNull=*/true));
+
+  filter.insert(INT64_MIN);
+  filter.insert(INT64_MAX);
+  EXPECT_TRUE(filter.testInt64Range(INT64_MIN, INT64_MIN, /*hasNull=*/false));
+  EXPECT_TRUE(filter.testInt64Range(INT64_MAX, INT64_MAX, /*hasNull=*/false));
+}
+
+TEST(FilterTest, bloomFilterProbeRangeBounds) {
+  using Outcome = BigintValuesUsingBloomFilter::Outcome;
+  BigintValuesUsingBloomFilter filter(4, /*nullAllowed=*/true);
+  const std::array<int64_t, 7> missedKeys{
+      INT64_MIN, INT64_MIN + 1, -1, 0, 1, INT64_MAX - 1, INT64_MAX};
+  for (int64_t key : missedKeys) {
+    ASSERT_FALSE(filter.testInt64(key)) << key;
+  }
+  EXPECT_TRUE(filter.testInt64Range(-1, 1, /*hasNull=*/false));
+
+  const struct {
+    int64_t min;
+    int64_t max;
+    uint32_t budget;
+    Outcome outcome;
+    uint32_t probes;
+  } cases[] = {
+      {-1, 1, 3, Outcome::kNoMatch, 3},
+      {-1, 1, 2, Outcome::kBudgetExceeded, 0},
+      {0, 0, 0, Outcome::kBudgetExceeded, 0},
+      {0, 0, 1, Outcome::kNoMatch, 1},
+      {1, -1, 0, Outcome::kMayMatch, 0},
+      {INT64_MIN, INT64_MIN + 1, 2, Outcome::kNoMatch, 2},
+      {INT64_MAX - 1, INT64_MAX, 2, Outcome::kNoMatch, 2},
+      {0, int64_t{UINT32_MAX} + 1, 1, Outcome::kBudgetExceeded, 0},
+      {INT64_MIN, INT64_MAX, UINT32_MAX, Outcome::kBudgetExceeded, 0},
+  };
+  for (const auto& test : cases) {
+    SCOPED_TRACE(
+        testing::Message() << "min=" << test.min << " max=" << test.max
+                           << " budget=" << test.budget);
+    const auto [outcome, probes] =
+        filter.probeInt64Range(test.min, test.max, test.budget);
+    EXPECT_EQ(outcome, test.outcome);
+    EXPECT_EQ(probes, test.probes);
+  }
+}
+
+TEST(FilterTest, bloomFilterProbeRangeStopsAtFirstMatch) {
+  using Outcome = BigintValuesUsingBloomFilter::Outcome;
+  BigintValuesUsingBloomFilter filter(4, /*nullAllowed=*/false);
+  filter.insert(0);
+  ASSERT_FALSE(filter.testInt64(-2));
+  ASSERT_FALSE(filter.testInt64(-1));
+  ASSERT_TRUE(filter.testInt64(0));
+
+  const auto lower = filter.probeInt64Range(0, 2, 3);
+  EXPECT_EQ(lower.outcome, Outcome::kMayMatch);
+  EXPECT_EQ(lower.probes, 1);
+
+  const auto upper = filter.probeInt64Range(-2, 0, 3);
+  EXPECT_EQ(upper.outcome, Outcome::kMayMatch);
+  EXPECT_EQ(upper.probes, 3);
+
+  const auto overBudget = filter.probeInt64Range(0, 2, 2);
+  EXPECT_EQ(overBudget.outcome, Outcome::kBudgetExceeded);
+  EXPECT_EQ(overBudget.probes, 0);
+}
+
+TEST(FilterTest, bloomFilterProbeRangeUsesExactCompanion) {
+  using Outcome = BigintValuesUsingBloomFilter::Outcome;
+  BigintValuesUsingBloomFilter filter(4, /*nullAllowed=*/false);
+  filter.insert(0);
+  filter.insert(1);
+  ASSERT_TRUE(filter.testInt64(0));
+
+  NegatedBigintRange notZero(0, 0, /*nullAllowed=*/false);
+  const auto merged = filter.mergeWith(&notZero);
+  ASSERT_EQ(merged->kind(), FilterKind::kBigintValuesUsingBloomFilter);
+  const auto* bloom = merged->as<BigintValuesUsingBloomFilter>();
+  ASSERT_FALSE(bloom->testInt64(-1));
+  ASSERT_FALSE(bloom->testInt64(0));
+  ASSERT_TRUE(bloom->testInt64(1));
+  EXPECT_TRUE(bloom->testInt64Range(-1, 0, /*hasNull=*/false));
+
+  const auto miss = bloom->probeInt64Range(-1, 0, 2);
+  EXPECT_EQ(miss.outcome, Outcome::kNoMatch);
+  EXPECT_EQ(miss.probes, 2);
+
+  const auto hit = bloom->probeInt64Range(0, 1, 2);
+  EXPECT_EQ(hit.outcome, Outcome::kMayMatch);
+  EXPECT_EQ(hit.probes, 2);
+}
+
 TEST(FilterTest, bigintValuesUsingBloomFilterMergeWith) {
   BigintValuesUsingBloomFilter filter(4, false);
   for (int64_t x : {2, 3, 5, 7}) {
@@ -891,6 +994,7 @@ TEST(FilterTest, bloomMergeKeepsBothFilters) {
       EXPECT_TRUE(merged->testInt64(3));
       EXPECT_TRUE(merged->testInt64(7));
       EXPECT_FALSE(merged->testInt64Range(0, 0, /*hasNull=*/false));
+      EXPECT_FALSE(merged->testInt64Range(1, 1, /*hasNull=*/false));
       EXPECT_FALSE(merged->testNull());
     }
   };

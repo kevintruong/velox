@@ -37,11 +37,10 @@ void ParquetData::filterRowGroups(
     uint64_t /*rowsPerRowGroup*/,
     const dwio::common::StatsContext& writerContext,
     FilterRowGroupsResult& result) {
-  auto parquetStatsContext =
-      reinterpret_cast<const ParquetStatsContext*>(&writerContext);
+  const auto& parquetStatsContext =
+      static_cast<const ParquetStatsContext&>(writerContext);
   if (type_->parquetType_.has_value() &&
-      parquetStatsContext->shouldIgnoreStatistics(
-          type_->parquetType_.value())) {
+      parquetStatsContext.shouldIgnoreStatistics(type_->parquetType_.value())) {
     return;
   }
   result.totalCount =
@@ -55,7 +54,18 @@ void ParquetData::filterRowGroups(
     result.metadataFilterResults.emplace_back(
         scanSpec.metadataFilterNodeAt(i), std::vector<uint64_t>(nwords));
   }
-  if (scanSpec.filter() || scanSpec.numMetadataFilters() > 0) {
+  const auto* filter = scanSpec.filter();
+  const bool eligibleForBloomProbes = filter &&
+      filter->kind() == common::FilterKind::kBigintValuesUsingBloomFilter &&
+      maxRepeat_ == 0 && requestedIntegerKind_ &&
+      Type::isIntegralKind(*requestedIntegerKind_) &&
+      (type_->parquetType_ == thrift::Type::INT32 ||
+       type_->parquetType_ == thrift::Type::INT64);
+  if (eligibleForBloomProbes) {
+    parquetStatsContext.addBloomRangeFilter(
+        *this, *filter->as<common::BigintValuesUsingBloomFilter>());
+  }
+  if (filter || scanSpec.numMetadataFilters() > 0) {
     for (auto i = 0; i < fileMetaDataPtr_.numRowGroups(); ++i) {
       // Already excluded by another column or by the caller (e.g. row group
       // outside the split range, empty row group). Skip statistics build and
@@ -65,7 +75,7 @@ void ParquetData::filterRowGroups(
       if (bits::isBitSet(result.filterResult.data(), i)) {
         continue;
       }
-      if (scanSpec.filter() && !rowGroupMatches(i, scanSpec.filter())) {
+      if (filter && !rowGroupMatches(i, filter, eligibleForBloomProbes)) {
         bits::setBit(result.filterResult.data(), i);
         continue;
       }
@@ -84,26 +94,96 @@ void ParquetData::filterRowGroups(
 
 bool ParquetData::rowGroupMatches(
     uint32_t rowGroupId,
-    const common::Filter* filter) {
-  auto column = type_->column();
-  auto type = type_->type();
-  auto rowGroup = fileMetaDataPtr_.rowGroup(rowGroupId);
-  assert(rowGroup.numColumns() != 0);
-
+    const common::Filter* filter,
+    bool preflightBloomStats) {
   if (!filter) {
     return true;
   }
+  auto rowGroup = fileMetaDataPtr_.rowGroup(rowGroupId);
+  assert(rowGroup.numColumns() != 0);
 
-  auto columnChunk = rowGroup.columnChunk(column);
-  if (columnChunk.hasStatistics()) {
-    auto columnStats = columnChunk.getColumnStatistics(
-        type_->type(),
-        rowGroup.numRows(),
-        type_->convertedType_,
-        type_->logicalType_);
-    return testFilter(filter, columnStats.get(), rowGroup.numRows(), type);
+  auto columnChunk = rowGroup.columnChunk(type_->column());
+  if (!columnChunk.hasStatistics()) {
+    return true;
   }
-  return true;
+
+  const auto& type = type_->type();
+  if (preflightBloomStats) {
+    const auto certificate = certifyBloomRange(columnChunk, rowGroup.numRows());
+    if (!certificate.canUseStatistics) {
+      return true;
+    }
+    if (certificate.range) {
+      const auto& [min, max, mayHaveNull] = *certificate.range;
+      if (mayHaveNull && filter->testNull()) {
+        return true;
+      }
+      // This preserves the existing singleton and exact-companion checks.
+      return filter->testInt64Range(min, max, mayHaveNull);
+    }
+  }
+
+  auto columnStats = columnChunk.getColumnStatistics(
+      type,
+      rowGroup.numRows(),
+      type_->convertedType_,
+      type_->logicalType_,
+      requestedIntegerKind_);
+  return testFilter(filter, columnStats.get(), rowGroup.numRows(), type);
+}
+
+ParquetIntegerRangeCertificate ParquetData::certifyBloomRange(
+    const ColumnChunkMetaDataPtr& chunk,
+    int64_t numRows) const {
+  return chunk.integerRangeForBloomPruning(
+      *type_->type(),
+      numRows,
+      type_->convertedType_,
+      type_->logicalType_,
+      *requestedIntegerKind_);
+}
+
+bool ParquetData::rowGroupMayMatchBloomRange(
+    int32_t rowGroupId,
+    const common::BigintValuesUsingBloomFilter& filter,
+    ParquetStatsContext& context,
+    uint32_t& groupProbesRemaining) const {
+  const auto group = fileMetaDataPtr_.rowGroup(rowGroupId);
+  const auto range =
+      certifyBloomRange(group.columnChunk(type_->column()), group.numRows())
+          .range;
+  return !range || range->min == range->max ||
+      (range->mayHaveNull && filter.testNull()) ||
+      context.bloomRangeMayMatch(
+          filter, range->min, range->max, groupProbesRemaining);
+}
+
+void ParquetStatsContext::pruneBloomRanges(
+    uint64_t* excluded,
+    int32_t numRowGroups) {
+  if (bloomRangeFilters_.empty()) {
+    return;
+  }
+  bits::testUnsetBits(excluded, 0, numRowGroups, [&](int32_t i) {
+    uint32_t groupProbesRemaining = kBloomProbesPerRowGroup;
+    for (const auto& [column, filter] : bloomRangeFilters_) {
+      // A non-singleton needs room for at least two probes. Charge for each
+      // certificate examination even if it leads to zero Bloom lookups.
+      if (bloomProbesRemaining_ < 2 ||
+          bloomRangeCandidatesExamined_ == kBloomRangeCandidatesPerSplit) {
+        ++bloomRangeBudgetFallbacks_;
+        return false;
+      }
+      ++bloomRangeCandidatesExamined_;
+      if (!column->rowGroupMayMatchBloomRange(
+              i, *filter, *this, groupProbesRemaining)) {
+        bits::setBit(excluded, i);
+        break;
+      }
+    }
+    return true;
+  });
+  bloomRangeFilters_.clear();
 }
 
 void ParquetData::enqueueRowGroup(

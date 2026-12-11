@@ -386,6 +386,34 @@ bool BigintValuesUsingBitmask::testingEquals(const Filter& other) const {
   return false;
 }
 
+BigintValuesUsingBloomFilter::RangeProbeResult
+BigintValuesUsingBloomFilter::probeInt64Range(
+    int64_t min,
+    int64_t max,
+    uint32_t probeBudget) const {
+  if (min > max) {
+    return {Outcome::kMayMatch, 0};
+  }
+
+  // The unsigned difference is exact for ordered endpoints. Comparing the
+  // span directly avoids overflowing when the inclusive count is 2^64.
+  const auto span = static_cast<uint64_t>(max) - static_cast<uint64_t>(min);
+  if (span >= probeBudget) {
+    return {Outcome::kBudgetExceeded, 0};
+  }
+
+  uint32_t probes = 0;
+  for (auto key = min;; ++key) {
+    ++probes;
+    if (testInt64(key)) {
+      return {Outcome::kMayMatch, probes};
+    }
+    if (key == max) {
+      return {Outcome::kNoMatch, probes};
+    }
+  }
+}
+
 folly::dynamic BigintValuesUsingBloomFilter::serialize() const {
   // A merged bloom filter exists only in a task's scan spec, which is built
   // after the plan is deserialized. Nothing serializes it.

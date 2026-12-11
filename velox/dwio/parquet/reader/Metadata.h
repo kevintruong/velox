@@ -22,6 +22,19 @@
 
 namespace facebook::velox::parquet {
 
+struct ParquetIntegerRange {
+  int64_t min;
+  int64_t max;
+  bool mayHaveNull;
+};
+
+struct ParquetIntegerRangeCertificate {
+  std::optional<ParquetIntegerRange> range;
+  // Missing or unsupported bounds can still use existing statistics paths.
+  // Malformed statistics must be kept away from those paths as well.
+  bool canUseStatistics{true};
+};
+
 /// ColumnChunkMetaDataPtr is a proxy around pointer to thrift::ColumnChunk.
 class ColumnChunkMetaDataPtr {
  public:
@@ -49,13 +62,24 @@ class ColumnChunkMetaDataPtr {
   /// Check the presence of the index page offset in ColumnChunk metadata.
   bool hasIndexPage() const;
 
-  /// Return the ColumnChunk statistics. Timestamp columns require
-  /// convertedType and logicalType to produce min/max statistics.
+  /// Return the ColumnChunk statistics. Logical annotations identify how to
+  /// decode the bounds. For unsigned small integers, the requested kind
+  /// determines whether those bounds are safe to use for pruning.
   std::unique_ptr<dwio::common::ColumnStatistics> getColumnStatistics(
       const TypePtr type,
       int64_t numRows,
       std::optional<thrift::ConvertedType> convertedType = std::nullopt,
-      const std::optional<thrift::LogicalType>& logicalType = std::nullopt);
+      const std::optional<thrift::LogicalType>& logicalType = std::nullopt,
+      std::optional<TypeKind> requestedKind = std::nullopt);
+
+  /// Preflight statistics and certify both bounds in the projected integer
+  /// domain. An absent null count is treated as potentially containing nulls.
+  ParquetIntegerRangeCertificate integerRangeForBloomPruning(
+      const Type& fileType,
+      int64_t numRows,
+      std::optional<thrift::ConvertedType> convertedType,
+      const std::optional<thrift::LogicalType>& logicalType,
+      TypeKind requestedKind) const;
 
   /// Return the Column Metadata Statistics Min Value
   std::string getColumnMetadataStatsMinValue();

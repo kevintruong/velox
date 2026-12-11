@@ -18,6 +18,7 @@
 #include <arrow/io/memory.h>
 #include <gmock/gmock.h>
 #include <algorithm>
+#include <array>
 #include <numeric>
 
 #include "velox/common/Casts.h"
@@ -37,6 +38,7 @@
 #include "velox/dwio/parquet/writer/arrow/Schema.h"
 #include "velox/expression/ExprToSubfieldFilter.h"
 #include "velox/type/DecimalUtil.h"
+#include "velox/vector/DecodedVector.h"
 #include "velox/vector/tests/utils/VectorMaker.h"
 
 using namespace facebook::velox;
@@ -1221,6 +1223,249 @@ TEST_F(ParquetReaderTest, parseUnsignedInt5) {
             2000000000000000000ULL,
             3000000000000000000ULL})});
   assertReadWithExpected("uint.parquet", rowType, expected);
+}
+
+TEST_F(ParquetReaderTest, unsignedInt32StatisticsOnWidening) {
+  namespace parquet_arrow = facebook::velox::parquet::arrow;
+  using parquet_arrow::ConvertedType;
+  using parquet_arrow::Repetition;
+  using parquet_arrow::schema::GroupNode;
+  using parquet_arrow::schema::PrimitiveNode;
+
+  struct TestCase {
+    ConvertedType::type annotation;
+    int32_t value;
+    TypePtr narrowType;
+  };
+  for (const auto& [annotation, value, narrowType] :
+       {TestCase{ConvertedType::kUint8, 255, TINYINT()},
+        TestCase{ConvertedType::kUint16, 65535, SMALLINT()}}) {
+    SCOPED_TRACE(value);
+    const auto schema = std::static_pointer_cast<GroupNode>(GroupNode::make(
+        "schema",
+        Repetition::kRequired,
+        {PrimitiveNode::make(
+            "key",
+            Repetition::kRequired,
+            parquet_arrow::Type::kInt32,
+            annotation)}));
+    auto sink = parquet_arrow::createOutputStream();
+    auto writer = parquet_arrow::ParquetFileWriter::open(sink, schema);
+    static_cast<parquet_arrow::Int32Writer*>(
+        writer->appendRowGroup()->nextColumn())
+        ->writeBatch(1, nullptr, nullptr, &value);
+    writer->close();
+    PARQUET_ASSIGN_OR_THROW(auto data, sink->Finish());
+
+    auto makeReader = [&](const RowTypePtr& rowType) {
+      auto readerOptions = makeDefaultReaderOptions();
+      readerOptions.setFileSchema(rowType);
+      auto file = std::make_shared<InMemoryReadFile>(data->ToString());
+      auto input = std::make_unique<BufferedInput>(
+          file, FileIoContext{.pool = &readerOptions.memoryPool()});
+      return ParquetReader(std::move(input), readerOptions);
+    };
+
+    const auto wideType = ROW({"key"}, {BIGINT()});
+    auto reader = makeReader(wideType);
+    ASSERT_EQ(reader.fileMetaData().numRowGroups(), 1);
+    const auto& column =
+        static_cast<const ParquetTypeWithId&>(*reader.typeWithId()->childAt(0));
+    const auto expectBounds = [&](const auto& stats) {
+      const auto* integerStats =
+          dynamic_cast<const IntegerColumnStatistics*>(stats.get());
+      ASSERT_NE(integerStats, nullptr);
+      EXPECT_EQ(integerStats->getMinimum(), value);
+      EXPECT_EQ(integerStats->getMaximum(), value);
+    };
+    expectBounds(reader.columnStatistics(column.id()));
+
+    auto group = reader.fileMetaData().rowGroup(0);
+    auto chunk = group.columnChunk(0);
+    ASSERT_TRUE(column.logicalType_.has_value());
+    ASSERT_TRUE(column.convertedType_.has_value());
+    expectBounds(chunk.getColumnStatistics(
+        narrowType,
+        group.numRows(),
+        std::nullopt,
+        column.logicalType_,
+        TypeKind::BIGINT));
+    expectBounds(chunk.getColumnStatistics(
+        narrowType,
+        group.numRows(),
+        column.convertedType_,
+        std::nullopt,
+        TypeKind::BIGINT));
+
+    auto bloom = std::make_shared<BigintValuesUsingBloomFilter>(1, false);
+    bloom->insert(value);
+    ASSERT_FALSE(bloom->testInt64(-1));
+    const auto expected =
+        makeNamedRowVector("key", makeFlatVector<int64_t>({value}));
+    for (const FilterPtr& filter :
+         {FilterPtr(std::make_shared<BigintRange>(value, value, false)),
+          FilterPtr(bloom)}) {
+      SCOPED_TRACE(filter->kindName());
+      auto filterReader = makeReader(wideType);
+      auto scanSpec = makeScanSpec(wideType);
+      scanSpec->childByName("key")->setFilter(filter);
+      EXPECT_TRUE(common::testFilters(*scanSpec, filterReader));
+      auto options = makeRowReaderOpts(wideType);
+      options.setScanSpec(scanSpec);
+      auto rowReader = filterReader.createRowReader(options);
+      assertReadWithReaderAndExpected(
+          wideType, *rowReader, expected, *leafPool_);
+      dwio::common::RuntimeStats runtimeStats;
+      rowReader->updateRuntimeStats(runtimeStats);
+      EXPECT_EQ(runtimeStats.skippedStrides, 0);
+      EXPECT_EQ(runtimeStats.processedStrides, 1);
+    }
+
+    auto narrowReader = makeReader(ROW({"key"}, {narrowType}));
+    auto narrowStats = narrowReader.columnStatistics(
+        narrowReader.typeWithId()->childAt(0)->id());
+    auto* narrowIntegers =
+        dynamic_cast<IntegerColumnStatistics*>(narrowStats.get());
+    ASSERT_NE(narrowIntegers, nullptr);
+    EXPECT_FALSE(narrowIntegers->getMinimum().has_value());
+    EXPECT_FALSE(narrowIntegers->getMaximum().has_value());
+  }
+}
+
+TEST_F(ParquetReaderTest, unsignedInt32StatisticsOnSignedProjection) {
+  namespace parquet_arrow = facebook::velox::parquet::arrow;
+  using parquet_arrow::ConvertedType;
+  using parquet_arrow::Repetition;
+  using parquet_arrow::schema::GroupNode;
+  using parquet_arrow::schema::PrimitiveNode;
+
+  struct TestCase {
+    ConvertedType::type annotation;
+    TypePtr type;
+    bool allowNarrowing{false};
+  };
+  for (const auto& [annotation, type, allowNarrowing] :
+       {TestCase{ConvertedType::kUint8, TINYINT()},
+        TestCase{ConvertedType::kUint16, SMALLINT()},
+        TestCase{ConvertedType::kUint16, TINYINT(), true}}) {
+    SCOPED_TRACE(type->toString());
+    SCOPED_TRACE(annotation);
+    constexpr int32_t kValue = 7;
+    const auto schema = std::static_pointer_cast<GroupNode>(GroupNode::make(
+        "schema",
+        Repetition::kRequired,
+        {PrimitiveNode::make(
+            "key",
+            Repetition::kRequired,
+            parquet_arrow::Type::kInt32,
+            annotation)}));
+    auto sink = parquet_arrow::createOutputStream();
+    auto writer = parquet_arrow::ParquetFileWriter::open(sink, schema);
+    static_cast<parquet_arrow::Int32Writer*>(
+        writer->appendRowGroup()->nextColumn())
+        ->writeBatch(1, nullptr, nullptr, &kValue);
+    writer->close();
+    PARQUET_ASSIGN_OR_THROW(auto data, sink->Finish());
+
+    const auto projection = ROW({"key"}, {type});
+    auto readerOptions = makeDefaultReaderOptions();
+    readerOptions.setFileSchema(projection);
+    auto parquetOptions = std::make_shared<ParquetReaderOptions>();
+    parquetOptions->setAllowInt32Narrowing(allowNarrowing);
+    readerOptions.setFormatSpecificOptions(std::move(parquetOptions));
+    auto input = std::make_unique<BufferedInput>(
+        std::make_shared<InMemoryReadFile>(data->ToString()),
+        FileIoContext{.pool = &readerOptions.memoryPool()});
+    ParquetReader reader(std::move(input), readerOptions);
+    const auto& column =
+        static_cast<const ParquetTypeWithId&>(*reader.typeWithId()->childAt(0));
+    ASSERT_TRUE(column.logicalType_.has_value());
+    ASSERT_TRUE(column.convertedType_.has_value());
+
+    const auto group = reader.fileMetaData().rowGroup(0);
+    auto chunk = group.columnChunk(0);
+    for (const bool logical : {false, true}) {
+      SCOPED_TRACE(logical);
+      auto stats = chunk.getColumnStatistics(
+          column.type(),
+          group.numRows(),
+          logical ? std::nullopt : column.convertedType_,
+          logical ? column.logicalType_ : std::nullopt,
+          type->kind());
+      const auto* integers =
+          dynamic_cast<const IntegerColumnStatistics*>(stats.get());
+      ASSERT_NE(integers, nullptr);
+      EXPECT_EQ(integers->getMinimum(), kValue);
+      EXPECT_EQ(integers->getMaximum(), kValue);
+    }
+
+    auto scanSpec = makeScanSpec(projection);
+    scanSpec->childByName("key")->setFilter(
+        std::make_shared<BigintRange>(kValue + 1, kValue + 1, false));
+    EXPECT_FALSE(common::testFilters(*scanSpec, reader));
+
+    auto options = makeRowReaderOpts(projection);
+    options.setScanSpec(scanSpec);
+    auto rowReader = reader.createRowReader(options);
+    VectorPtr output = BaseVector::create(projection, 0, leafPool_.get());
+    EXPECT_EQ(rowReader->next(1, output), 0);
+    dwio::common::RuntimeStats runtimeStats;
+    rowReader->updateRuntimeStats(runtimeStats);
+    EXPECT_EQ(runtimeStats.skippedStrides, 1);
+    EXPECT_EQ(runtimeStats.processedStrides, 0);
+  }
+}
+
+TEST_F(
+    ParquetReaderTest,
+    unsignedInt32StatisticsValidateSignedProjectionBounds) {
+  const auto encode = [](int32_t value) {
+    return std::string(reinterpret_cast<const char*>(&value), sizeof(value));
+  };
+  const auto signedMax = std::numeric_limits<int8_t>::max();
+  struct TestCase {
+    std::optional<std::string> min;
+    std::optional<std::string> max;
+    bool keepBounds;
+  };
+  for (const auto& [min, max, keepBounds] :
+       {TestCase{encode(0), encode(signedMax), true},
+        TestCase{encode(0), encode(signedMax + 1), false},
+        TestCase{std::nullopt, encode(signedMax), false},
+        TestCase{encode(0), std::nullopt, false},
+        TestCase{"x", encode(signedMax), false},
+        TestCase{encode(-1), encode(signedMax), false},
+        TestCase{encode(0), encode(256), false},
+        TestCase{encode(6), encode(5), false}}) {
+    thrift::ColumnChunk column;
+    auto& metadata = column.meta_data().ensure();
+    metadata.type() = thrift::Type::INT32;
+    auto& statistics = metadata.statistics().ensure();
+    statistics.null_count() = 1;
+    if (min) {
+      statistics.min_value() = *min;
+    }
+    if (max) {
+      statistics.max_value() = *max;
+    }
+    const auto stats = ColumnChunkMetaDataPtr(&column).getColumnStatistics(
+        TINYINT(),
+        2,
+        thrift::ConvertedType::UINT_8,
+        std::nullopt,
+        TypeKind::TINYINT);
+    const auto* integers =
+        dynamic_cast<const IntegerColumnStatistics*>(stats.get());
+    ASSERT_NE(integers, nullptr);
+    EXPECT_EQ(integers->hasNull(), true);
+    EXPECT_EQ(integers->getNumberOfValues(), 1);
+    EXPECT_EQ(
+        integers->getMinimum(),
+        keepBounds ? std::optional{int64_t{0}} : std::nullopt);
+    EXPECT_EQ(
+        integers->getMaximum(),
+        keepBounds ? std::optional<int64_t>{signedMax} : std::nullopt);
+  }
 }
 
 TEST_F(ParquetReaderTest, parseDate) {
@@ -3517,6 +3762,440 @@ TEST_F(ParquetReaderTest, timestampRowGroupPruning) {
            Timestamp::fromMicros(12'000'000)}));
   assertReadWithReaderAndFilters(
       *reader, rowType, std::move(filters), expected);
+}
+
+namespace {
+
+using NullableBigints = std::vector<std::optional<int64_t>>;
+
+std::string writeBigintRowGroups(
+    const std::vector<NullableBigints>& groups,
+    const std::vector<NullableBigints>& otherGroups = {}) {
+  namespace parquet_arrow = facebook::velox::parquet::arrow;
+  using parquet_arrow::schema::GroupNode;
+  using parquet_arrow::schema::PrimitiveNode;
+  parquet_arrow::schema::NodeVector columns{PrimitiveNode::make(
+      "key",
+      parquet_arrow::Repetition::kOptional,
+      parquet_arrow::Type::kInt64)};
+  if (!otherGroups.empty()) {
+    columns.push_back(
+        PrimitiveNode::make(
+            "other",
+            parquet_arrow::Repetition::kOptional,
+            parquet_arrow::Type::kInt64));
+  }
+  auto schema = std::static_pointer_cast<GroupNode>(
+      GroupNode::make("schema", parquet_arrow::Repetition::kRequired, columns));
+  auto sink = parquet_arrow::createOutputStream();
+  auto writer = parquet_arrow::ParquetFileWriter::open(sink, schema);
+  const auto writeColumn = [](auto* rowGroup, const NullableBigints& group) {
+    std::vector<int16_t> definitionLevels;
+    std::vector<int64_t> values;
+    for (const auto& value : group) {
+      definitionLevels.push_back(value.has_value());
+      if (value) {
+        values.push_back(*value);
+      }
+    }
+    static_cast<parquet_arrow::Int64Writer*>(rowGroup->nextColumn())
+        ->writeBatch(
+            group.size(), definitionLevels.data(), nullptr, values.data());
+  };
+  for (size_t i = 0; i < groups.size(); ++i) {
+    auto* rowGroup = writer->appendRowGroup();
+    writeColumn(rowGroup, groups[i]);
+    if (!otherGroups.empty()) {
+      writeColumn(rowGroup, otherGroups.at(i));
+    }
+  }
+  writer->close();
+  PARQUET_ASSIGN_OR_THROW(auto data, sink->Finish());
+  return data->ToString();
+}
+
+template <typename T = int64_t>
+NullableBigints readIntegerKeys(
+    RowReader& reader,
+    const RowTypePtr& rowType,
+    memory::MemoryPool* pool,
+    const Filter* filter = nullptr) {
+  NullableBigints result;
+  for (;;) {
+    VectorPtr batch = BaseVector::create(rowType, 0, pool);
+    if (!reader.next(128, batch)) {
+      return result;
+    }
+    if (batch->size() == 0) {
+      continue;
+    }
+    const DecodedVector keys(
+        *batch->as<RowVector>()->childAt(0)->loadedVector());
+    for (auto i = 0; i < batch->size(); ++i) {
+      if (keys.isNullAt(i)) {
+        if (!filter || filter->testNull()) {
+          result.push_back(std::nullopt);
+        }
+      } else if (!filter || filter->testInt64(keys.valueAt<T>(i))) {
+        result.push_back(keys.valueAt<T>(i));
+      }
+    }
+  }
+}
+
+int64_t parquetMetric(const RuntimeStats& stats, std::string_view name) {
+  const auto metrics = stats.toRuntimeMetricMap();
+  const auto it = metrics.find(
+      fmt::format("{}.{}", FileFormatName::toName(FileFormat::PARQUET), name));
+  return it == metrics.end() ? 0 : it->second.sum;
+}
+
+} // namespace
+
+TEST_F(ParquetReaderTest, bloomFilterPrunesBoundedRowGroupsBeforePrefetch) {
+  const auto data = writeBigintRowGroups(
+      {{20, 23}, {100, 101}, {std::nullopt, 20, 23}, {100, 1000}, {20, 23}},
+      {{0, 0}, {1, 1}, {2, 2, 2}, {3, 3}, {4, 4}});
+  const auto rowType = ROW({"key", "other"}, {BIGINT(), BIGINT()});
+  const auto bloom = std::make_shared<BigintValuesUsingBloomFilter>(1, true);
+  bloom->insert(100);
+  for (int64_t i = 20; i <= 23; ++i) {
+    ASSERT_FALSE(bloom->testInt64(i));
+  }
+  ASSERT_FALSE(bloom->testInt64(101));
+  ASSERT_FALSE(bloom->testInt64(1000));
+
+  auto readerOptions = makeDefaultReaderOptions();
+  readerOptions.setFilePreloadThreshold(0).setFooterSpeculativeIoSize(8);
+  readerOptions.setPrefetchRowGroups(4);
+  auto baseline = createReaderFromBytes(data, readerOptions);
+  ASSERT_EQ(baseline->fileMetaData().numRowGroups(), 5);
+  auto options = makeRowReaderOpts(rowType);
+  const auto makeGroupScan = [&] {
+    auto scan = makeScanSpec(rowType);
+    // The last group is already rejected by a different column's statistics.
+    scan->childByName("other")->setFilter(
+        std::make_shared<BigintRange>(0, 3, false));
+    return scan;
+  };
+  auto scan = makeGroupScan();
+  options.setScanSpec(scan);
+  auto baselineRows = baseline->createRowReader(options);
+  EXPECT_TRUE(
+      static_cast<ParquetRowReader&>(*baselineRows).isRowGroupBuffered(0));
+  const auto expected =
+      readIntegerKeys(*baselineRows, rowType, leafPool_.get(), bloom.get());
+  EXPECT_EQ(expected, (NullableBigints{100, std::nullopt, 100}));
+  RuntimeStats baselineStats;
+  baselineRows->updateRuntimeStats(baselineStats);
+  EXPECT_EQ(baselineStats.skippedStrides, 1);
+
+  auto reader = createReaderFromBytes(data, readerOptions);
+  scan = makeGroupScan();
+  scan->childByName("key")->setFilter(bloom);
+  options.setScanSpec(scan);
+  auto rows = reader->createRowReader(options);
+  auto& parquetRows = static_cast<ParquetRowReader&>(*rows);
+  EXPECT_FALSE(parquetRows.isRowGroupBuffered(0));
+  for (int32_t i = 1; i < 4; ++i) {
+    EXPECT_TRUE(parquetRows.isRowGroupBuffered(i)) << i;
+  }
+
+  // These counters are available as soon as row groups are scheduled.
+  RuntimeStats stats;
+  rows->updateRuntimeStats(stats);
+  EXPECT_EQ(stats.skippedStrides, baselineStats.skippedStrides + 1);
+  EXPECT_EQ(stats.processedStrides, 3);
+  EXPECT_EQ(parquetMetric(stats, "bloomRangePrunedRowGroups"), 1);
+  EXPECT_EQ(parquetMetric(stats, "bloomRangeProbedValues"), 5);
+  EXPECT_EQ(parquetMetric(stats, "bloomRangeExaminedCandidates"), 4);
+  EXPECT_EQ(parquetMetric(stats, "bloomRangeBudgetFallbacks"), 1);
+  EXPECT_EQ(readIntegerKeys(*rows, rowType, leafPool_.get()), expected);
+  EXPECT_FALSE(parquetRows.isRowGroupBuffered(0));
+}
+
+TEST_F(ParquetReaderTest, bloomFilterSharesRangeProbeBudgetAcrossRowGroups) {
+  const auto bloom = std::make_shared<BigintValuesUsingBloomFilter>(1, false);
+  bloom->insert(100);
+  for (int64_t i = 20; i <= 23; ++i) {
+    ASSERT_FALSE(bloom->testInt64(i));
+  }
+  ASSERT_FALSE(bloom->testInt64(101));
+
+  const auto rowType = ROW("key", BIGINT());
+  for (const auto lastRangeSize : {2, 3}) {
+    SCOPED_TRACE(lastRangeSize);
+    // An early hit and 31 four-value misses spend 125 probes. The next
+    // 4-value range falls back, and the 2- or 3-value range fits. Neither
+    // remainder can fund another non-singleton. The cheap singleton check
+    // still rejects the last group.
+    std::vector<NullableBigints> groups(32, {20, 23});
+    groups.insert(groups.begin(), NullableBigints{100, 101});
+    groups.push_back({20, 20 + lastRangeSize - 1});
+    groups.insert(groups.end(), 128, NullableBigints{20, 22});
+    groups.push_back({20, 20});
+    auto reader = createReaderFromBytes(
+        writeBigintRowGroups(groups), makeDefaultReaderOptions());
+    auto options = makeRowReaderOpts(rowType);
+    auto scan = makeScanSpec(rowType);
+    scan->childByName("key")->setFilter(bloom);
+    options.setScanSpec(scan);
+    auto rows = reader->createRowReader(options);
+    EXPECT_EQ(
+        readIntegerKeys(*rows, rowType, leafPool_.get()),
+        (NullableBigints{100}));
+    RuntimeStats stats;
+    rows->updateRuntimeStats(stats);
+    EXPECT_EQ(stats.skippedStrides, 33);
+    EXPECT_EQ(stats.processedStrides, 130);
+    EXPECT_EQ(parquetMetric(stats, "bloomRangePrunedRowGroups"), 32);
+    EXPECT_EQ(
+        parquetMetric(stats, "bloomRangeProbedValues"), 125 + lastRangeSize);
+    EXPECT_EQ(parquetMetric(stats, "bloomRangeExaminedCandidates"), 34);
+    EXPECT_EQ(parquetMetric(stats, "bloomRangeBudgetFallbacks"), 2);
+  }
+}
+
+TEST_F(ParquetReaderTest, bloomFilterBoundsBroadRangeExaminations) {
+  const auto bloom = std::make_shared<BigintValuesUsingBloomFilter>(1, false);
+  bloom->insert(100);
+  ASSERT_FALSE(bloom->testInt64(108));
+  for (int64_t i = 20; i <= 23; ++i) {
+    ASSERT_FALSE(bloom->testInt64(i));
+  }
+
+  // These 9-value bounds exceed the group cap, so none spend a probe.
+  std::vector<NullableBigints> groups(128, {100, 108});
+  groups.push_back({20, 23});
+  const auto data = writeBigintRowGroups(groups);
+  const auto rowType = ROW("key", BIGINT());
+  auto readerOptions = makeDefaultReaderOptions();
+  auto options = makeRowReaderOpts(rowType);
+  auto baseline = createReaderFromBytes(data, readerOptions);
+  options.setScanSpec(makeScanSpec(rowType));
+  auto baselineRows = baseline->createRowReader(options);
+  const auto expected =
+      readIntegerKeys(*baselineRows, rowType, leafPool_.get(), bloom.get());
+  ASSERT_EQ(expected, NullableBigints(128, 100));
+
+  auto reader = createReaderFromBytes(data, readerOptions);
+  auto scan = makeScanSpec(rowType);
+  scan->childByName("key")->setFilter(bloom);
+  options.setScanSpec(scan);
+  auto rows = reader->createRowReader(options);
+  EXPECT_EQ(readIntegerKeys(*rows, rowType, leafPool_.get()), expected);
+  RuntimeStats stats;
+  rows->updateRuntimeStats(stats);
+  EXPECT_EQ(stats.skippedStrides, 0);
+  EXPECT_EQ(stats.processedStrides, groups.size());
+  EXPECT_EQ(parquetMetric(stats, "bloomRangePrunedRowGroups"), 0);
+  EXPECT_EQ(parquetMetric(stats, "bloomRangeProbedValues"), 0);
+  EXPECT_EQ(parquetMetric(stats, "bloomRangeExaminedCandidates"), 64);
+  // One fallback per examined broad range, plus one for stopping the pass.
+  EXPECT_EQ(parquetMetric(stats, "bloomRangeBudgetFallbacks"), 65);
+}
+
+TEST_F(ParquetReaderTest, bloomFiltersShareProbeBudgetWithinRowGroup) {
+  const auto data =
+      writeBigintRowGroups({{100, 101}, {100, 101}}, {{20, 27}, {20, 26}});
+  const auto rowType = ROW({"key", "other"}, {BIGINT(), BIGINT()});
+  const auto bloom = std::make_shared<BigintValuesUsingBloomFilter>(1, false);
+  bloom->insert(100);
+  for (int64_t i = 20; i <= 27; ++i) {
+    ASSERT_FALSE(bloom->testInt64(i));
+  }
+  auto reader = createReaderFromBytes(data, makeDefaultReaderOptions());
+  auto options = makeRowReaderOpts(rowType);
+  auto scan = makeScanSpec(rowType);
+  scan->childByName("key")->setFilter(bloom);
+  scan->childByName("other")->setFilter(bloom);
+  options.setScanSpec(scan);
+  auto rows = reader->createRowReader(options);
+  // A hit in the first column leaves room for seven probes on the second.
+  EXPECT_TRUE(readIntegerKeys(*rows, rowType, leafPool_.get()).empty());
+  RuntimeStats stats;
+  rows->updateRuntimeStats(stats);
+  EXPECT_EQ(stats.skippedStrides, 1);
+  EXPECT_EQ(stats.processedStrides, 1);
+  EXPECT_EQ(parquetMetric(stats, "bloomRangePrunedRowGroups"), 1);
+  EXPECT_EQ(parquetMetric(stats, "bloomRangeProbedValues"), 9);
+  EXPECT_EQ(parquetMetric(stats, "bloomRangeBudgetFallbacks"), 1);
+}
+
+TEST_F(ParquetReaderTest, bloomFilterRangeRespectsUnsignedProjection) {
+  namespace parquet_arrow = facebook::velox::parquet::arrow;
+  using parquet_arrow::schema::GroupNode;
+  using parquet_arrow::schema::PrimitiveNode;
+  auto schema = std::static_pointer_cast<GroupNode>(GroupNode::make(
+      "schema",
+      parquet_arrow::Repetition::kRequired,
+      {PrimitiveNode::make(
+          "key",
+          parquet_arrow::Repetition::kRequired,
+          parquet_arrow::Type::kInt32,
+          parquet_arrow::ConvertedType::kUint8)}));
+  auto sink = parquet_arrow::createOutputStream();
+  auto writer = parquet_arrow::ParquetFileWriter::open(sink, schema);
+  for (const auto& values :
+       {std::array<int32_t, 2>{20, 23}, std::array<int32_t, 2>{254, 255}}) {
+    static_cast<parquet_arrow::Int32Writer*>(
+        writer->appendRowGroup()->nextColumn())
+        ->writeBatch(values.size(), nullptr, nullptr, values.data());
+  }
+  writer->close();
+  PARQUET_ASSIGN_OR_THROW(auto data, sink->Finish());
+
+  const auto rowType = ROW("key", TINYINT());
+  auto readerOptions = makeDefaultReaderOptions();
+  readerOptions.setFileSchema(rowType);
+  auto reader = createReaderFromBytes(data->ToString(), readerOptions);
+  ASSERT_EQ(reader->fileMetaData().numRowGroups(), 2);
+  const auto bloom = std::make_shared<BigintValuesUsingBloomFilter>(1, false);
+  // The row filter sees the decoded value before conversion to signed TINYINT.
+  bloom->insert(255);
+  for (int64_t i = 20; i <= 23; ++i) {
+    ASSERT_FALSE(bloom->testInt64(i));
+  }
+  ASSERT_FALSE(bloom->testInt64(-2));
+  ASSERT_FALSE(bloom->testInt64(-1));
+  ASSERT_FALSE(bloom->testInt64(254));
+  auto scan = makeScanSpec(rowType);
+  scan->childByName("key")->setFilter(bloom);
+  auto options = makeRowReaderOpts(rowType);
+  options.setScanSpec(scan);
+  auto rows = reader->createRowReader(options);
+  auto& parquetRows = static_cast<ParquetRowReader&>(*rows);
+  EXPECT_FALSE(parquetRows.isRowGroupBuffered(0));
+  EXPECT_TRUE(parquetRows.isRowGroupBuffered(1));
+  EXPECT_EQ(
+      readIntegerKeys<int8_t>(*rows, rowType, leafPool_.get()),
+      (NullableBigints{-1}));
+  RuntimeStats stats;
+  rows->updateRuntimeStats(stats);
+  EXPECT_EQ(stats.skippedStrides, 1);
+  EXPECT_EQ(stats.processedStrides, 1);
+  EXPECT_EQ(parquetMetric(stats, "bloomRangePrunedRowGroups"), 1);
+  EXPECT_EQ(parquetMetric(stats, "bloomRangeProbedValues"), 4);
+  EXPECT_EQ(parquetMetric(stats, "bloomRangeBudgetFallbacks"), 0);
+}
+
+TEST_F(ParquetReaderTest, bloomFilterRangeHandlesSignedEndpoints) {
+  constexpr auto kMin = std::numeric_limits<int64_t>::min();
+  constexpr auto kMax = std::numeric_limits<int64_t>::max();
+  const auto data = writeBigintRowGroups(
+      {{kMin, kMin + 1}, {kMax - 1, kMax}, {kMin, 100, kMax}});
+  const auto rowType = ROW("key", BIGINT());
+  const auto bloom = std::make_shared<BigintValuesUsingBloomFilter>(1, false);
+  bloom->insert(100);
+  for (const auto value : {kMin, kMin + 1, kMax - 1, kMax}) {
+    ASSERT_FALSE(bloom->testInt64(value));
+  }
+  auto reader = createReaderFromBytes(data, makeDefaultReaderOptions());
+  auto scan = makeScanSpec(rowType);
+  scan->childByName("key")->setFilter(bloom);
+  auto options = makeRowReaderOpts(rowType);
+  options.setScanSpec(scan);
+  auto rows = reader->createRowReader(options);
+  EXPECT_EQ(
+      readIntegerKeys(*rows, rowType, leafPool_.get()), (NullableBigints{100}));
+  RuntimeStats stats;
+  rows->updateRuntimeStats(stats);
+  EXPECT_EQ(stats.skippedStrides, 2);
+  EXPECT_EQ(stats.processedStrides, 1);
+  EXPECT_EQ(parquetMetric(stats, "bloomRangePrunedRowGroups"), 2);
+  EXPECT_EQ(parquetMetric(stats, "bloomRangeProbedValues"), 4);
+  EXPECT_EQ(parquetMetric(stats, "bloomRangeBudgetFallbacks"), 1);
+}
+
+TEST_F(ParquetReaderTest, bloomFilterRangePreflightsStatistics) {
+  const auto data = writeBigintRowGroups({
+      {100, 101},
+      {100, 101},
+      {100, 101},
+      {100, 101},
+      {400, 401},
+      {std::nullopt, std::nullopt},
+  });
+  auto [footer, offset] = readFooter(data);
+  auto& groups = *footer.row_groups();
+  const auto column = [&](int i) -> thrift::ColumnMetaData& {
+    return *groups[i].columns()->at(0).meta_data();
+  };
+  column(0).statistics().reset();
+  auto& shortStats = *column(1).statistics();
+  constexpr int32_t kWrongSingleton = 20;
+  shortStats.min_value() = std::string(
+      reinterpret_cast<const char*>(&kWrongSingleton), sizeof(kWrongSingleton));
+  shortStats.max_value() = *shortStats.min_value();
+  auto& reversedStats = *column(2).statistics();
+  std::swap(*reversedStats.min_value(), *reversedStats.max_value());
+  column(3).statistics()->null_count() = -1;
+  // A valid one-sided bound still supports the existing exact-companion check.
+  column(4).statistics()->max_value().reset();
+  column(4).statistics()->max().reset();
+
+  auto reader = createReaderFromBytes(
+      appendFooter(data.substr(0, offset), footer), makeDefaultReaderOptions());
+  const auto rowType = ROW("key", BIGINT());
+  auto bloom = std::make_shared<BigintValuesUsingBloomFilter>(1, false);
+  bloom->insert(100);
+  ASSERT_FALSE(bloom->testInt64(101));
+  BigintRange exact(-100'000, 101, false);
+  auto merged = bloom->mergeWith(&exact);
+  ASSERT_EQ(merged->kind(), FilterKind::kBigintValuesUsingBloomFilter);
+  auto scan = makeScanSpec(rowType);
+  scan->childByName("key")->setFilter(std::move(merged));
+  auto options = makeRowReaderOpts(rowType);
+  options.setScanSpec(scan);
+  auto rows = reader->createRowReader(options);
+  EXPECT_EQ(
+      readIntegerKeys(*rows, rowType, leafPool_.get()),
+      (NullableBigints{100, 100, 100, 100}));
+  RuntimeStats stats;
+  rows->updateRuntimeStats(stats);
+  EXPECT_EQ(stats.skippedStrides, 2);
+  EXPECT_EQ(stats.processedStrides, 4);
+  EXPECT_EQ(parquetMetric(stats, "bloomRangePrunedRowGroups"), 0);
+  EXPECT_EQ(parquetMetric(stats, "bloomRangeProbedValues"), 0);
+  EXPECT_EQ(parquetMetric(stats, "bloomRangeBudgetFallbacks"), 0);
+}
+
+TEST_F(ParquetReaderTest, bloomFilterPrunesSingletonRowGroups) {
+  auto filter = std::make_unique<BigintValuesUsingBloomFilter>(1, false);
+  filter->insert(0);
+  std::vector<int64_t> misses;
+  for (int64_t key : {1, 2, 3, 100, 101, 102}) {
+    if (!filter->testInt64(key)) {
+      misses.push_back(key);
+    }
+  }
+  ASSERT_GE(misses.size(), 2);
+  ASSERT_GT(misses.back() - misses.front(), 8);
+  auto reader = createReaderFromBytes(
+      writeBigintRowGroups({
+          {misses.front(), misses.front()},
+          {misses.front(), misses.back()},
+          {0, 0},
+      }),
+      makeDefaultReaderOptions());
+  ASSERT_EQ(reader->fileMetaData().numRowGroups(), 3);
+
+  const auto rowType = ROW("key", BIGINT());
+  auto scanSpec = makeScanSpec(rowType);
+  scanSpec->childByName("key")->setFilter(std::move(filter));
+  auto options = makeRowReaderOpts(rowType);
+  options.setScanSpec(scanSpec);
+  auto rowReader = reader->createRowReader(options);
+  EXPECT_EQ(
+      readIntegerKeys(*rowReader, rowType, leafPool_.get()),
+      (NullableBigints{0, 0}));
+
+  dwio::common::RuntimeStats stats;
+  rowReader->updateRuntimeStats(stats);
+  EXPECT_EQ(stats.skippedStrides, 1);
+  EXPECT_EQ(stats.processedStrides, 2);
+  EXPECT_EQ(parquetMetric(stats, "bloomRangePrunedRowGroups"), 0);
+  EXPECT_EQ(parquetMetric(stats, "bloomRangeProbedValues"), 0);
 }
 
 TEST_F(ParquetReaderTest, readTimeMillis) {

@@ -17,6 +17,8 @@
 #include "velox/dwio/parquet/reader/Metadata.h"
 
 #include <gtest/gtest.h>
+#include <limits>
+#include <tuple>
 #include "velox/dwio/parquet/thrift/ParquetThrift.h"
 
 namespace facebook::velox::parquet {
@@ -35,7 +37,345 @@ size_t estimateFileSize(const thrift::FileMetaData& metadata) {
   return FileMetaDataPtr(&metadata).estimateFileMetadataSize();
 }
 
+template <typename T>
+std::string integerStat(T value) {
+  return std::string(reinterpret_cast<const char*>(&value), sizeof(value));
+}
+
+template <typename T>
+thrift::ColumnChunk integerColumn(thrift::Type physicalType, T min, T max) {
+  thrift::ColumnChunk column;
+  auto& metadata = column.meta_data().ensure();
+  metadata.type() = physicalType;
+  auto& stats = metadata.statistics().ensure();
+  stats.min_value() = integerStat(min);
+  stats.max_value() = integerStat(max);
+  stats.null_count() = 0;
+  return column;
+}
+
+thrift::LogicalType integerAnnotation(int8_t width, bool isSigned) {
+  thrift::IntType integer;
+  integer.bitWidth() = width;
+  integer.isSigned() = isSigned;
+  thrift::LogicalType logicalType;
+  logicalType.set_INTEGER(integer);
+  return logicalType;
+}
+
+void expectIntegerRange(
+    const std::optional<ParquetIntegerRange>& range,
+    int64_t min,
+    int64_t max,
+    bool mayHaveNull = false) {
+  ASSERT_TRUE(range.has_value());
+  EXPECT_EQ(range->min, min);
+  EXPECT_EQ(range->max, max);
+  EXPECT_EQ(range->mayHaveNull, mayHaveNull);
+}
+
 } // namespace
+
+TEST(MetadataTest, integerRangeSignedPhysicalWidths) {
+  const auto int32Min = std::numeric_limits<int32_t>::min();
+  const auto int32Max = std::numeric_limits<int32_t>::max();
+  const auto int64Min = std::numeric_limits<int64_t>::min();
+  const auto int64Max = std::numeric_limits<int64_t>::max();
+  auto int32Column = integerColumn(thrift::Type::INT32, int32Min, int32Max);
+  auto int64Column = integerColumn(thrift::Type::INT64, int64Min, int64Max);
+  const ColumnChunkMetaDataPtr int32Range(&int32Column);
+  const ColumnChunkMetaDataPtr int64Range(&int64Column);
+  expectIntegerRange(
+      int32Range
+          .integerRangeForBloomPruning(
+              *INTEGER(), 2, std::nullopt, std::nullopt, TypeKind::BIGINT)
+          .range,
+      int32Min,
+      int32Max);
+  expectIntegerRange(
+      int64Range
+          .integerRangeForBloomPruning(
+              *BIGINT(),
+              2,
+              thrift::ConvertedType::INT_64,
+              integerAnnotation(64, true),
+              TypeKind::BIGINT)
+          .range,
+      int64Min,
+      int64Max);
+  EXPECT_FALSE(
+      int32Range
+          .integerRangeForBloomPruning(
+              *INTEGER(), 2, std::nullopt, std::nullopt, TypeKind::SMALLINT)
+          .range);
+
+  auto& stats = *int32Column.meta_data()->statistics();
+  stats.min_value() = integerStat<int32_t>(-129);
+  stats.max_value() = integerStat<int32_t>(128);
+  expectIntegerRange(
+      int32Range
+          .integerRangeForBloomPruning(
+              *INTEGER(), 2, std::nullopt, std::nullopt, TypeKind::SMALLINT)
+          .range,
+      -129,
+      128);
+}
+
+TEST(MetadataTest, integerRangeHonorsSignedAnnotations) {
+  for (const auto& [width, converted, fileType, min, max] :
+       {std::tuple{
+            8,
+            thrift::ConvertedType::INT_8,
+            TypePtr(TINYINT()),
+            int32_t{-128},
+            int32_t{127}},
+        std::tuple{
+            16,
+            thrift::ConvertedType::INT_16,
+            TypePtr(SMALLINT()),
+            int32_t{-32768},
+            int32_t{32767}},
+        std::tuple{
+            32,
+            thrift::ConvertedType::INT_32,
+            TypePtr(INTEGER()),
+            std::numeric_limits<int32_t>::min(),
+            std::numeric_limits<int32_t>::max()}}) {
+    SCOPED_TRACE(width);
+    auto column = integerColumn(thrift::Type::INT32, min, max);
+    const ColumnChunkMetaDataPtr metadata(&column);
+    expectIntegerRange(
+        metadata
+            .integerRangeForBloomPruning(
+                *fileType,
+                2,
+                converted,
+                integerAnnotation(width, true),
+                TypeKind::BIGINT)
+            .range,
+        min,
+        max);
+    expectIntegerRange(
+        metadata
+            .integerRangeForBloomPruning(
+                *INTEGER(),
+                2,
+                std::nullopt,
+                integerAnnotation(width, true),
+                TypeKind::BIGINT)
+            .range,
+        min,
+        max);
+    if (width < 32) {
+      auto& stats = *column.meta_data()->statistics();
+      stats.min_value() = integerStat(min - 1);
+      EXPECT_FALSE(
+          metadata
+              .integerRangeForBloomPruning(
+                  *fileType, 2, converted, std::nullopt, TypeKind::BIGINT)
+              .range);
+      stats.min_value() = integerStat(min);
+      stats.max_value() = integerStat(max + 1);
+      EXPECT_FALSE(
+          metadata
+              .integerRangeForBloomPruning(
+                  *fileType, 2, converted, std::nullopt, TypeKind::BIGINT)
+              .range);
+    }
+  }
+}
+
+TEST(MetadataTest, integerRangeUnsignedProjection) {
+  for (const auto& [width, converted, fileType, signedMax, unsignedMax] :
+       {std::tuple{
+            8,
+            thrift::ConvertedType::UINT_8,
+            TypePtr(TINYINT()),
+            int32_t{127},
+            int32_t{255}},
+        std::tuple{
+            16,
+            thrift::ConvertedType::UINT_16,
+            TypePtr(SMALLINT()),
+            int32_t{32767},
+            int32_t{65535}}}) {
+    SCOPED_TRACE(width);
+    const auto logicalType = integerAnnotation(width, false);
+    auto column = integerColumn(thrift::Type::INT32, signedMax - 1, signedMax);
+    const ColumnChunkMetaDataPtr metadata(&column);
+    expectIntegerRange(
+        metadata
+            .integerRangeForBloomPruning(
+                *fileType, 2, converted, std::nullopt, fileType->kind())
+            .range,
+        signedMax - 1,
+        signedMax);
+
+    auto& stats = *column.meta_data()->statistics();
+    stats.max_value() = integerStat(signedMax + 1);
+    EXPECT_FALSE(metadata
+                     .integerRangeForBloomPruning(
+                         *fileType, 2, converted, logicalType, fileType->kind())
+                     .range);
+    stats.max_value() = integerStat(unsignedMax);
+    expectIntegerRange(
+        metadata
+            .integerRangeForBloomPruning(
+                *fileType, 2, converted, logicalType, TypeKind::INTEGER)
+            .range,
+        signedMax - 1,
+        unsignedMax);
+    expectIntegerRange(
+        metadata
+            .integerRangeForBloomPruning(
+                *INTEGER(), 2, std::nullopt, logicalType, TypeKind::INTEGER)
+            .range,
+        signedMax - 1,
+        unsignedMax);
+    stats.min() = *stats.min_value();
+    stats.max() = *stats.max_value();
+    stats.min_value().reset();
+    stats.max_value().reset();
+    expectIntegerRange(
+        metadata
+            .integerRangeForBloomPruning(
+                *fileType, 2, converted, std::nullopt, TypeKind::BIGINT)
+            .range,
+        signedMax - 1,
+        unsignedMax);
+    stats.max_value() = integerStat<int64_t>(unsignedMax);
+    EXPECT_FALSE(
+        metadata
+            .integerRangeForBloomPruning(
+                *fileType, 2, converted, logicalType, TypeKind::INTEGER)
+            .range);
+    stats.min_value() = integerStat<int32_t>(-1);
+    stats.max_value() = integerStat(unsignedMax);
+    EXPECT_FALSE(
+        metadata
+            .integerRangeForBloomPruning(
+                *fileType, 2, converted, logicalType, TypeKind::INTEGER)
+            .range);
+    stats.min_value() = integerStat<int32_t>(0);
+    stats.max_value() = integerStat(unsignedMax + 1);
+    EXPECT_FALSE(
+        metadata
+            .integerRangeForBloomPruning(
+                *fileType, 2, converted, logicalType, TypeKind::INTEGER)
+            .range);
+  }
+}
+
+TEST(MetadataTest, integerRangePrefersModernBoundsToLegacyBounds) {
+  auto column = integerColumn(thrift::Type::INT32, int32_t{-12}, int32_t{13});
+  const ColumnChunkMetaDataPtr metadata(&column);
+  auto range = [&]() {
+    return metadata
+        .integerRangeForBloomPruning(
+            *TINYINT(),
+            2,
+            thrift::ConvertedType::INT_8,
+            std::nullopt,
+            TypeKind::TINYINT)
+        .range;
+  };
+  auto& stats = *column.meta_data()->statistics();
+  stats.min() = integerStat<int32_t>(-20);
+  stats.max() = integerStat<int32_t>(21);
+  expectIntegerRange(range(), -12, 13);
+
+  stats.min_value().reset();
+  expectIntegerRange(range(), -20, 13);
+  stats.max_value().reset();
+  expectIntegerRange(range(), -20, 21);
+
+  stats.max() = integerStat<int8_t>(21);
+  EXPECT_FALSE(range());
+  stats.max() = integerStat<int32_t>(21);
+  stats.min_value() = "";
+  EXPECT_FALSE(range());
+}
+
+TEST(MetadataTest, integerRangeRejectsMissingMalformedOrReversedBounds) {
+  thrift::ColumnChunk column;
+  const ColumnChunkMetaDataPtr metadata(&column);
+  auto range = [&]() {
+    return metadata
+        .integerRangeForBloomPruning(
+            *BIGINT(), 2, std::nullopt, std::nullopt, TypeKind::BIGINT)
+        .range;
+  };
+  EXPECT_FALSE(range());
+  column.meta_data().ensure().type() = thrift::Type::INT64;
+  EXPECT_FALSE(range());
+  auto& stats = column.meta_data()->statistics().ensure();
+  stats.min_value() = integerStat<int64_t>(10);
+  EXPECT_FALSE(range());
+  stats.max_value() = integerStat<int64_t>(9);
+  EXPECT_FALSE(range());
+  stats.max_value() = integerStat<int32_t>(11);
+  EXPECT_FALSE(range());
+  stats.max_value() = integerStat<int64_t>(11) + 'x';
+  EXPECT_FALSE(range());
+  stats.max_value() = integerStat<int64_t>(11);
+  stats.min_value().reset();
+  EXPECT_FALSE(range());
+}
+
+TEST(MetadataTest, integerRangeRejectsUnsupportedOrConflictingTypes) {
+  auto column = integerColumn(thrift::Type::INT32, int32_t{3}, int32_t{7});
+  const ColumnChunkMetaDataPtr metadata(&column);
+  auto range = [&](const Type& fileType,
+                   std::optional<thrift::ConvertedType> converted,
+                   const std::optional<thrift::LogicalType>& logical,
+                   TypeKind requested = TypeKind::BIGINT) {
+    return metadata
+        .integerRangeForBloomPruning(fileType, 2, converted, logical, requested)
+        .range;
+  };
+  EXPECT_FALSE(range(
+      *TINYINT(), thrift::ConvertedType::INT_8, integerAnnotation(8, false)));
+  EXPECT_FALSE(range(
+      *TINYINT(), thrift::ConvertedType::UINT_8, integerAnnotation(16, false)));
+  EXPECT_FALSE(range(*INTEGER(), thrift::ConvertedType::DATE, std::nullopt));
+  EXPECT_FALSE(range(*INTEGER(), std::nullopt, integerAnnotation(32, false)));
+  EXPECT_FALSE(range(*INTEGER(), std::nullopt, integerAnnotation(24, true)));
+  EXPECT_FALSE(range(*BIGINT(), thrift::ConvertedType::INT_64, std::nullopt));
+  thrift::LogicalType date;
+  date.set_DATE(thrift::DateType{});
+  EXPECT_FALSE(range(*INTEGER(), std::nullopt, date));
+  EXPECT_FALSE(range(*DATE(), std::nullopt, std::nullopt));
+  EXPECT_FALSE(range(*INTEGER(), std::nullopt, std::nullopt, TypeKind::DOUBLE));
+  column.meta_data()->type() = thrift::Type::FLOAT;
+  EXPECT_FALSE(range(*INTEGER(), std::nullopt, std::nullopt));
+  column = integerColumn(thrift::Type::INT64, int64_t{3}, int64_t{7});
+  EXPECT_FALSE(range(*DECIMAL(10, 2), std::nullopt, std::nullopt));
+  EXPECT_FALSE(range(*BIGINT(), std::nullopt, std::nullopt, TypeKind::INTEGER));
+}
+
+TEST(MetadataTest, integerRangeValidatesNullCount) {
+  auto column = integerColumn(thrift::Type::INT32, int32_t{0}, int32_t{1});
+  const ColumnChunkMetaDataPtr metadata(&column);
+  auto range = [&](int64_t numRows) {
+    return metadata
+        .integerRangeForBloomPruning(
+            *INTEGER(), numRows, std::nullopt, std::nullopt, TypeKind::INTEGER)
+        .range;
+  };
+  auto& stats = *column.meta_data()->statistics();
+  EXPECT_FALSE(range(0));
+  EXPECT_FALSE(range(-1));
+  stats.null_count() = -1;
+  EXPECT_FALSE(range(2));
+  stats.null_count() = 3;
+  EXPECT_FALSE(range(2));
+  stats.null_count() = 2;
+  EXPECT_FALSE(range(2));
+  stats.null_count() = 1;
+  expectIntegerRange(range(2), 0, 1, true);
+  stats.null_count().reset();
+  expectIntegerRange(range(2), 0, 1, true);
+}
 
 // An empty ColumnChunk has no heap-backed payloads; the estimate must
 // equal sizeof(thrift::ColumnChunk) and never double-count inline
