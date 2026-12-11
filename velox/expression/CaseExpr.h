@@ -18,7 +18,6 @@
 #include <string>
 
 #include "velox/expression/CaseExprBase.h"
-#include "velox/expression/ExprConstants.h"
 #include "velox/expression/FunctionCallToSpecialForm.h"
 #include "velox/expression/VectorFunction.h"
 
@@ -56,19 +55,25 @@ class CaseExpr : public CaseExprBase {
       const std::vector<ExprPtr>& inputs,
       ExprPtr eqExpr,
       RowTypePtr eqInputType,
-      bool inputsSupportFlatNoNullsFastPath,
-      const std::string& caseName = expression::kCase);
+      bool inputsSupportFlatNoNullsFastPath);
 
-  /// Builds the named equality Expr over a synthetic two-column row of
+  /// Constructs a CASE expression using its registered name for SQL replay.
+  CaseExpr(
+      TypePtr type,
+      const std::vector<ExprPtr>& inputs,
+      ExprPtr eqExpr,
+      RowTypePtr eqInputType,
+      bool inputsSupportFlatNoNullsFastPath,
+      const std::string& caseName);
+
+  /// Builds an 'eq' Expr over a synthetic two-column row of
   /// type ROW(comparisonType, comparisonType) and constructs a CaseExpr.
   static ExprPtr create(
       TypePtr type,
       std::vector<ExprPtr> inputs,
       const TypePtr& comparisonType,
       bool trackCpuUsage,
-      const core::QueryConfig& config,
-      const std::string& equalityName = "eq",
-      const std::string& caseName = expression::kCase);
+      const core::QueryConfig& config);
 
   void clearCache() override {
     CaseExprBase::clearCache();
@@ -103,12 +108,6 @@ class CaseExpr : public CaseExprBase {
 
 class CaseCallToSpecialForm : public FunctionCallToSpecialForm {
  public:
-  CaseCallToSpecialForm() = default;
-
-  explicit CaseCallToSpecialForm(std::string equalityName);
-
-  CaseCallToSpecialForm(std::string caseName, std::string equalityName);
-
   /// Returns the type of the first THEN clause.  Throws if:
   ///   - fewer than 3 arguments are provided,
   ///   - THEN (and optional ELSE) clause types are inconsistent.
@@ -139,10 +138,12 @@ class CaseCallToSpecialForm : public FunctionCallToSpecialForm {
   /// inputs. A signature taking a bare type variable covers the others. The
   /// list is partial because a signature cannot repeat WHEN/THEN pairs.
   SpecialFormSignatures signatures() const override;
-
- private:
-  std::string caseName_{expression::kCase};
-  std::string equalityName_{"eq"};
 };
+
+/// Creates a CASE special form that compares inputs with equalityName and
+/// preserves caseName in SQL replay.
+std::unique_ptr<CaseCallToSpecialForm> makeNamedCaseCallToSpecialForm(
+    std::string caseName,
+    std::string equalityName);
 
 } // namespace facebook::velox::exec

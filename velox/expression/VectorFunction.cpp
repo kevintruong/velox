@@ -222,13 +222,13 @@ getVectorFunctionWithMetadata(
     const std::vector<TypePtr>& inputTypes,
     const std::vector<VectorPtr>& constantInputs,
     const core::QueryConfig& config) {
-  return getVectorFunctionWithMetadata(
+  return getVectorFunctionWithExpectedReturnType(
       name, inputTypes, constantInputs, config, /*expectedReturnType=*/nullptr);
 }
 
 std::optional<
     std::pair<std::shared_ptr<VectorFunction>, VectorFunctionMetadata>>
-getVectorFunctionWithMetadata(
+getVectorFunctionWithExpectedReturnType(
     const std::string& name,
     const std::vector<TypePtr>& inputTypes,
     const std::vector<VectorPtr>& constantInputs,

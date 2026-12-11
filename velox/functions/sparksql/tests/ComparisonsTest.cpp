@@ -450,7 +450,7 @@ TEST_F(ComparisonsTest, qualifiedCaseSqlRoundTrip) {
       folly::makeGuard([] { sparksql::registerFunctions(""); });
   registerFunction<functions::EqFunction, bool, Generic<T1>, Generic<T1>>(
       {equalityName});
-  exec::registerFunctionCallToSpecialForms(caseName, equalityName);
+  exec::registerFunctionCallToSpecialFormsWithCase(caseName, equalityName);
 
   const auto input = makeRowVector(
       {makeArrayVectorFromJson<int64_t>({"[null]"}),

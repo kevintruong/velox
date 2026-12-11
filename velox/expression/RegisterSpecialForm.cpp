@@ -31,10 +31,10 @@
 namespace facebook::velox::exec {
 
 void registerFunctionCallToSpecialForms() {
-  registerFunctionCallToSpecialForms(expression::kCase, "eq");
+  registerFunctionCallToSpecialFormsWithCase(expression::kCase, "eq");
 }
 
-void registerFunctionCallToSpecialForms(
+void registerFunctionCallToSpecialFormsWithCase(
     const std::string& caseName,
     const std::string& equalityName) {
   registerFunctionCallToSpecialForm(
@@ -54,8 +54,7 @@ void registerFunctionCallToSpecialForms(
   registerFunctionCallToSpecialForm(
       expression::kSwitch, std::make_unique<SwitchCallToSpecialForm>());
   registerFunctionCallToSpecialForm(
-      caseName,
-      std::make_unique<CaseCallToSpecialForm>(caseName, equalityName));
+      caseName, makeNamedCaseCallToSpecialForm(caseName, equalityName));
   registerFunctionCallToSpecialForm(
       expression::kTry, std::make_unique<TryCallToSpecialForm>());
   registerFunctionCallToSpecialForm(

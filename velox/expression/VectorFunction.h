@@ -239,7 +239,7 @@ getVectorFunctionWithMetadata(
 /// matching signature before invoking the function factory.
 std::optional<
     std::pair<std::shared_ptr<VectorFunction>, VectorFunctionMetadata>>
-getVectorFunctionWithMetadata(
+getVectorFunctionWithExpectedReturnType(
     const std::string& name,
     const std::vector<TypePtr>& inputTypes,
     const std::vector<VectorPtr>& constantInputs,

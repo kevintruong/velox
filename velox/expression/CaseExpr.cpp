@@ -48,6 +48,20 @@ CaseExpr::CaseExpr(
     const std::vector<ExprPtr>& inputs,
     ExprPtr eqExpr,
     RowTypePtr eqInputType,
+    bool inputsSupportFlatNoNullsFastPath)
+    : CaseExpr(
+          std::move(type),
+          inputs,
+          std::move(eqExpr),
+          std::move(eqInputType),
+          inputsSupportFlatNoNullsFastPath,
+          expression::kCase) {}
+
+CaseExpr::CaseExpr(
+    TypePtr type,
+    const std::vector<ExprPtr>& inputs,
+    ExprPtr eqExpr,
+    RowTypePtr eqInputType,
     bool inputsSupportFlatNoNullsFastPath,
     const std::string& caseName)
     : CaseExprBase(
@@ -77,12 +91,12 @@ CaseExpr::CaseExpr(
   }
 }
 
-// static
-ExprPtr CaseExpr::create(
+namespace {
+
+ExprPtr createCaseExpr(
     TypePtr type,
     std::vector<ExprPtr> inputs,
     const TypePtr& comparisonType,
-    bool /* trackCpuUsage */,
     const core::QueryConfig& config,
     const std::string& equalityName,
     const std::string& caseName) {
@@ -131,7 +145,7 @@ ExprPtr CaseExpr::create(
   VectorFunctionMetadata eqMetadata;
   const std::vector<TypePtr> eqInputTypes{comparisonType, comparisonType};
   const auto& expectedReturnType = BOOLEAN();
-  if (auto vectorEq = getVectorFunctionWithMetadata(
+  if (auto vectorEq = getVectorFunctionWithExpectedReturnType(
           equalityName,
           eqInputTypes,
           /*constantInputs=*/{},
@@ -181,6 +195,23 @@ ExprPtr CaseExpr::create(
       std::move(eqInputType),
       inputsSupportFlatNoNullsFastPath,
       caseName);
+}
+
+} // namespace
+
+ExprPtr CaseExpr::create(
+    TypePtr type,
+    std::vector<ExprPtr> inputs,
+    const TypePtr& comparisonType,
+    bool /* trackCpuUsage */,
+    const core::QueryConfig& config) {
+  return createCaseExpr(
+      std::move(type),
+      std::move(inputs),
+      comparisonType,
+      config,
+      "eq",
+      expression::kCase);
 }
 
 void CaseExpr::evalCondition(
@@ -250,14 +281,6 @@ std::string CaseExpr::toSql(std::vector<VectorPtr>* complexConstants) const {
   sql << " END";
   return sql.str();
 }
-
-CaseCallToSpecialForm::CaseCallToSpecialForm(std::string equalityName)
-    : CaseCallToSpecialForm(expression::kCase, std::move(equalityName)) {}
-
-CaseCallToSpecialForm::CaseCallToSpecialForm(
-    std::string caseName,
-    std::string equalityName)
-    : caseName_{std::move(caseName)}, equalityName_{std::move(equalityName)} {}
 
 TypePtr CaseCallToSpecialForm::resolveType(
     const std::vector<TypePtr>& argTypes) {
@@ -381,11 +404,14 @@ TypePtr CaseCallToSpecialForm::resolveTypeWithCoercions(
   return resultType;
 }
 
-ExprPtr CaseCallToSpecialForm::constructSpecialForm(
+namespace {
+
+ExprPtr constructCase(
     const TypePtr& type,
     std::vector<ExprPtr>&& compiledChildren,
-    bool /* trackCpuUsage */,
-    const core::QueryConfig& config) {
+    const core::QueryConfig& config,
+    const std::string& equalityName,
+    const std::string& caseName) {
   VELOX_CHECK_GE(
       compiledChildren.size(), 3, "case requires at least 3 compiled children");
 
@@ -421,17 +447,14 @@ ExprPtr CaseCallToSpecialForm::constructSpecialForm(
     }
   }
 
-  return CaseExpr::create(
+  return createCaseExpr(
       type,
       std::move(compiledChildren),
       comparisonType,
-      /*trackCpuUsage=*/false,
       config,
-      equalityName_,
-      caseName_);
+      equalityName,
+      caseName);
 }
-
-namespace {
 
 // Returns a type variable name that 'variables' does not use.
 std::string unusedVariableName(
@@ -474,15 +497,13 @@ bool isGeneric(const FunctionSignature& eq) {
       it->second.isTypeParameter();
 }
 
-} // namespace
-
-SpecialFormSignatures CaseCallToSpecialForm::signatures() const {
+SpecialFormSignatures caseSignatures(const std::string& equalityName) {
   std::vector<const FunctionSignature*> eqSignatures;
   const auto vectorSignatures =
-      getVectorFunctionSignatures(equalityName_)
+      getVectorFunctionSignatures(equalityName)
           .value_or(std::vector<FunctionSignaturePtr>{});
   const auto simpleSignatures =
-      simpleFunctions().getFunctionSignatures(equalityName_);
+      simpleFunctions().getFunctionSignatures(equalityName);
   eqSignatures.reserve(vectorSignatures.size() + simpleSignatures.size());
   for (const auto& signature : vectorSignatures) {
     eqSignatures.push_back(signature.get());
@@ -503,6 +524,55 @@ SpecialFormSignatures CaseCallToSpecialForm::signatures() const {
     signatures.signatures.push_back(std::move(signature));
   }
   return signatures;
+}
+
+class NamedCaseCallToSpecialForm final : public CaseCallToSpecialForm {
+ public:
+  NamedCaseCallToSpecialForm(std::string caseName, std::string equalityName)
+      : caseName_{std::move(caseName)},
+        equalityName_{std::move(equalityName)} {}
+
+  ExprPtr constructSpecialForm(
+      const TypePtr& type,
+      std::vector<ExprPtr>&& compiledChildren,
+      bool /* trackCpuUsage */,
+      const core::QueryConfig& config) override {
+    return constructCase(
+        type, std::move(compiledChildren), config, equalityName_, caseName_);
+  }
+
+  SpecialFormSignatures signatures() const override {
+    return caseSignatures(equalityName_);
+  }
+
+ private:
+  const std::string caseName_;
+  const std::string equalityName_;
+};
+
+} // namespace
+
+ExprPtr CaseCallToSpecialForm::constructSpecialForm(
+    const TypePtr& type,
+    std::vector<ExprPtr>&& compiledChildren,
+    bool /* trackCpuUsage */,
+    const core::QueryConfig& config) {
+  return constructCase(
+      type, std::move(compiledChildren), config, "eq", expression::kCase);
+}
+
+SpecialFormSignatures CaseCallToSpecialForm::signatures() const {
+  return caseSignatures("eq");
+}
+
+std::unique_ptr<CaseCallToSpecialForm> makeNamedCaseCallToSpecialForm(
+    std::string caseName,
+    std::string equalityName) {
+  if (caseName == expression::kCase && equalityName == "eq") {
+    return std::make_unique<CaseCallToSpecialForm>();
+  }
+  return std::make_unique<NamedCaseCallToSpecialForm>(
+      std::move(caseName), std::move(equalityName));
 }
 
 } // namespace facebook::velox::exec

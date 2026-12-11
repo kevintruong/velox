@@ -91,7 +91,7 @@ extern void registerElementAtFunction(
 void registerAllSpecialFormGeneralFunctions(
     const std::string& prefix,
     std::string_view defaultOwner) {
-  exec::registerFunctionCallToSpecialForms(
+  exec::registerFunctionCallToSpecialFormsWithCase(
       prefix + expression::kCase, prefix + "eq");
   VELOX_REGISTER_VECTOR_FUNCTION_WITH_OWNER(udf_in, "in", defaultOwner);
   registerFunction<
