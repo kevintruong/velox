@@ -18,6 +18,7 @@
 #include <string>
 
 #include "velox/expression/CaseExprBase.h"
+#include "velox/expression/ExprConstants.h"
 #include "velox/expression/FunctionCallToSpecialForm.h"
 #include "velox/expression/VectorFunction.h"
 
@@ -55,7 +56,8 @@ class CaseExpr : public CaseExprBase {
       const std::vector<ExprPtr>& inputs,
       ExprPtr eqExpr,
       RowTypePtr eqInputType,
-      bool inputsSupportFlatNoNullsFastPath);
+      bool inputsSupportFlatNoNullsFastPath,
+      const std::string& caseName = expression::kCase);
 
   /// Builds the named equality Expr over a synthetic two-column row of
   /// type ROW(comparisonType, comparisonType) and constructs a CaseExpr.
@@ -65,16 +67,16 @@ class CaseExpr : public CaseExprBase {
       const TypePtr& comparisonType,
       bool trackCpuUsage,
       const core::QueryConfig& config,
-      const std::string& equalityName = "eq");
+      const std::string& equalityName = "eq",
+      const std::string& caseName = expression::kCase);
 
   void clearCache() override {
     CaseExprBase::clearCache();
     eqRow_.reset();
   }
 
-  /// Generates standard SQL CASE syntax so that the round-trip in testToSql
-  /// produces an identical expression tree.  The base Expr::toSql() would emit
-  /// "case"(...) which DuckDB cannot re-parse as a CASE expression.
+  /// Serializes bare CASE as standard SQL and emits the registered function
+  /// name for other CASE forms so replay resolves the same comparator.
   std::string toSql(
       std::vector<VectorPtr>* complexConstants = nullptr) const override;
 
@@ -104,6 +106,8 @@ class CaseCallToSpecialForm : public FunctionCallToSpecialForm {
   CaseCallToSpecialForm() = default;
 
   explicit CaseCallToSpecialForm(std::string equalityName);
+
+  CaseCallToSpecialForm(std::string caseName, std::string equalityName);
 
   /// Returns the type of the first THEN clause.  Throws if:
   ///   - fewer than 3 arguments are provided,
@@ -138,6 +142,7 @@ class CaseCallToSpecialForm : public FunctionCallToSpecialForm {
   SpecialFormSignatures signatures() const override;
 
  private:
+  std::string caseName_{expression::kCase};
   std::string equalityName_{"eq"};
 };
 

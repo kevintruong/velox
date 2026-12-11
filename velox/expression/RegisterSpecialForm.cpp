@@ -54,7 +54,8 @@ void registerFunctionCallToSpecialForms(
   registerFunctionCallToSpecialForm(
       expression::kSwitch, std::make_unique<SwitchCallToSpecialForm>());
   registerFunctionCallToSpecialForm(
-      caseName, std::make_unique<CaseCallToSpecialForm>(equalityName));
+      caseName,
+      std::make_unique<CaseCallToSpecialForm>(caseName, equalityName));
   registerFunctionCallToSpecialForm(
       expression::kTry, std::make_unique<TryCallToSpecialForm>());
   registerFunctionCallToSpecialForm(

@@ -48,12 +48,13 @@ CaseExpr::CaseExpr(
     const std::vector<ExprPtr>& inputs,
     ExprPtr eqExpr,
     RowTypePtr eqInputType,
-    bool inputsSupportFlatNoNullsFastPath)
+    bool inputsSupportFlatNoNullsFastPath,
+    const std::string& caseName)
     : CaseExprBase(
           SpecialFormKind::kCase,
           std::move(type),
           inputs,
-          expression::kCase,
+          caseName,
           /*hasSubject=*/true,
           inputsSupportFlatNoNullsFastPath),
       eqExpr_{std::move(eqExpr)},
@@ -83,7 +84,8 @@ ExprPtr CaseExpr::create(
     const TypePtr& comparisonType,
     bool /* trackCpuUsage */,
     const core::QueryConfig& config,
-    const std::string& equalityName) {
+    const std::string& equalityName,
+    const std::string& caseName) {
   VELOX_CHECK_GE(
       inputs.size(),
       3,
@@ -161,7 +163,8 @@ ExprPtr CaseExpr::create(
       std::move(inputs),
       std::move(eqExpr),
       std::move(eqInputType),
-      inputsSupportFlatNoNullsFastPath);
+      inputsSupportFlatNoNullsFastPath,
+      caseName);
 }
 
 void CaseExpr::evalCondition(
@@ -215,9 +218,10 @@ void CaseExpr::evalCondition(
 }
 
 std::string CaseExpr::toSql(std::vector<VectorPtr>* complexConstants) const {
-  // Generate standard SQL simple-CASE syntax so that the expression can be
-  // faithfully round-tripped through parseCaseExpr → CaseExpr without
-  // structural divergence.
+  if (name() != expression::kCase) {
+    return Expr::toSql(complexConstants);
+  }
+
   std::stringstream sql;
   sql << "CASE " << inputs_[0]->toSql(complexConstants);
   for (size_t i = 0; i < numCases_; i++) {
@@ -232,7 +236,12 @@ std::string CaseExpr::toSql(std::vector<VectorPtr>* complexConstants) const {
 }
 
 CaseCallToSpecialForm::CaseCallToSpecialForm(std::string equalityName)
-    : equalityName_{std::move(equalityName)} {}
+    : CaseCallToSpecialForm(expression::kCase, std::move(equalityName)) {}
+
+CaseCallToSpecialForm::CaseCallToSpecialForm(
+    std::string caseName,
+    std::string equalityName)
+    : caseName_{std::move(caseName)}, equalityName_{std::move(equalityName)} {}
 
 TypePtr CaseCallToSpecialForm::resolveType(
     const std::vector<TypePtr>& argTypes) {
@@ -402,7 +411,8 @@ ExprPtr CaseCallToSpecialForm::constructSpecialForm(
       comparisonType,
       /*trackCpuUsage=*/false,
       config,
-      equalityName_);
+      equalityName_,
+      caseName_);
 }
 
 namespace {
