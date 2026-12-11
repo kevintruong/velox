@@ -135,10 +135,9 @@ class CaseCallToSpecialForm : public FunctionCallToSpecialForm {
   }
 
   /// Returns signatures for a subject and one WHEN/THEN pair: (X,X,R) -> R for
-  /// each equality signature (X,X) -> boolean, or only the one that takes a
-  /// bare type variable, which covers the others. The list is empty when no
-  /// equality signature compares two arguments of the same type. It is partial
-  /// because a signature cannot repeat WHEN/THEN pairs.
+  /// each equality signature (X,X) -> boolean that accepts two non-constant
+  /// inputs. A signature taking a bare type variable covers the others. The
+  /// list is partial because a signature cannot repeat WHEN/THEN pairs.
   SpecialFormSignatures signatures() const override;
 
  private:
