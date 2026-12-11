@@ -1558,6 +1558,20 @@ class BigintValuesUsingBloomFilter final : public Filter {
     return !exact_ || exact_->testInt64Range(min, max, hasNull);
   }
 
+  enum class Outcome { kMayMatch, kNoMatch, kBudgetExceeded };
+
+  struct RangeProbeResult {
+    Outcome outcome;
+    uint32_t probes;
+  };
+
+  /// Tests keys in [min, max] in ascending order until the first possible
+  /// match. Inverted bounds return kMayMatch with zero probes. An interval
+  /// larger than probeBudget returns kBudgetExceeded with zero probes.
+  /// Callers are responsible for validating statistics and handling nulls.
+  RangeProbeResult
+  probeInt64Range(int64_t min, int64_t max, uint32_t probeBudget) const;
+
   std::unique_ptr<Filter> clone(std::optional<bool> nullAllowed) const override;
 
   folly::dynamic serialize() const override;
