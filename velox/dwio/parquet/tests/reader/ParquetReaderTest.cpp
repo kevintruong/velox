@@ -3925,11 +3925,11 @@ TEST_F(ParquetReaderTest, bloomFilterSharesRangeProbeBudgetAcrossRowGroups) {
   const auto rowType = ROW("key", BIGINT());
   for (const auto lastRangeSize : {2, 3}) {
     SCOPED_TRACE(lastRangeSize);
-    // An early hit and fifteen 4-value misses spend 61 probes. The next
+    // An early hit and 31 four-value misses spend 125 probes. The next
     // 4-value range falls back, and the 2- or 3-value range fits. Neither
     // remainder can fund another non-singleton. The cheap singleton check
     // still rejects the last group.
-    std::vector<NullableBigints> groups(16, {20, 23});
+    std::vector<NullableBigints> groups(32, {20, 23});
     groups.insert(groups.begin(), NullableBigints{100, 101});
     groups.push_back({20, 20 + lastRangeSize - 1});
     groups.insert(groups.end(), 128, NullableBigints{20, 22});
@@ -3946,12 +3946,12 @@ TEST_F(ParquetReaderTest, bloomFilterSharesRangeProbeBudgetAcrossRowGroups) {
         (NullableBigints{100}));
     RuntimeStats stats;
     rows->updateRuntimeStats(stats);
-    EXPECT_EQ(stats.skippedStrides, 17);
+    EXPECT_EQ(stats.skippedStrides, 33);
     EXPECT_EQ(stats.processedStrides, 130);
-    EXPECT_EQ(parquetMetric(stats, "bloomRangePrunedRowGroups"), 16);
+    EXPECT_EQ(parquetMetric(stats, "bloomRangePrunedRowGroups"), 32);
     EXPECT_EQ(
-        parquetMetric(stats, "bloomRangeProbedValues"), 61 + lastRangeSize);
-    EXPECT_EQ(parquetMetric(stats, "bloomRangeExaminedCandidates"), 18);
+        parquetMetric(stats, "bloomRangeProbedValues"), 125 + lastRangeSize);
+    EXPECT_EQ(parquetMetric(stats, "bloomRangeExaminedCandidates"), 34);
     EXPECT_EQ(parquetMetric(stats, "bloomRangeBudgetFallbacks"), 2);
   }
 }

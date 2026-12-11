@@ -93,14 +93,11 @@ struct ParquetStatsContext : dwio::common::StatsContext {
   }
 
  private:
-  // Provisional caps for benchmark comparison. The direct filters share the
-  // row-group and split budgets.
+  // Direct filters share the row-group and split budgets.
   static constexpr uint32_t kBloomProbesPerRowGroup = 8;
-  static constexpr uint32_t kBloomProbesPerSplit = 64;
-  // One candidate examination per split probe slot, including ranges that
-  // cannot be probed.
-  static constexpr uint32_t kBloomRangeCandidatesPerSplit =
-      kBloomProbesPerSplit;
+  static constexpr uint32_t kBloomProbesPerSplit = 128;
+  // Bound certificate examinations independently of actual Bloom probes.
+  static constexpr uint32_t kBloomRangeCandidatesPerSplit = 64;
 
   std::optional<SemanticVersion> parquetVersion;
   // Only the row reader's serial metadata pass updates the budget and totals.
