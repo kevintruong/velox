@@ -82,7 +82,8 @@ ExprPtr CaseExpr::create(
     std::vector<ExprPtr> inputs,
     const TypePtr& comparisonType,
     bool /* trackCpuUsage */,
-    const core::QueryConfig& config) {
+    const core::QueryConfig& config,
+    const std::string& equalityName) {
   VELOX_CHECK_GE(
       inputs.size(),
       3,
@@ -91,7 +92,7 @@ ExprPtr CaseExpr::create(
   const size_t numCases = numCasesFromInputs(inputs);
 
   // Cast the subject and each WHEN value to the comparison super-type so the
-  // single 'eq' Expr can be applied with a single uniform type.
+  // equality Expr can be applied with a single uniform type.
   CastCallToSpecialForm castForm;
   if (*inputs[0]->type() != *comparisonType) {
     inputs[0] = castForm.constructSpecialForm(
@@ -104,12 +105,12 @@ ExprPtr CaseExpr::create(
     }
   }
 
-  // Build a reusable 'eq' Expr over a two-column synthetic row. At evaluation
-  // time evalCondition wraps the cached subject and each WHEN vector into a
-  // RowVector matching this type, then calls eqExpr_->eval. The pattern
+  // Build a reusable equality Expr over a two-column synthetic row. At
+  // evaluation time evalCondition wraps the cached subject and each WHEN vector
+  // into a RowVector matching this type, then calls eqExpr_->eval. The pattern
   // mirrors how LambdaExpr's body Expr is evaluated against a synthetic row
   // of (lambda args + captures): only public Expr APIs are needed and we
-  // still get peeling, the registered eq variant's null semantics, and
+  // still get peeling, the registered comparator's null semantics, and
   // per-row error reporting.
   auto eqInputType = ROW({"c0", "c1"}, {comparisonType, comparisonType});
 
@@ -122,27 +123,25 @@ ExprPtr CaseExpr::create(
       std::make_shared<FieldReference>(
           comparisonType, std::vector<ExprPtr>{}, "c1"));
 
-  // Resolve 'eq' for the comparison type, mirroring compileCall: try the
-  // VectorFunction registry first (covers the SIMD eq for numeric, date,
-  // interval, and decimal types), then fall back to the SimpleFunction
-  // registry (which has a Generic<T1>, Generic<T1> eq registration that
-  // covers everything else — varchar, varbinary, timestamp, boolean, JSON,
-  // IPAddress, complex types, etc.).
+  // Resolve the named comparator as compileCall does. The vector registry
+  // gets priority over the simple registry.
   std::shared_ptr<VectorFunction> eqFunction;
   VectorFunctionMetadata eqMetadata;
   const std::vector<TypePtr> eqInputTypes{comparisonType, comparisonType};
   if (auto vectorEq = getVectorFunctionWithMetadata(
-          "eq", eqInputTypes, /*constantInputs=*/{}, config)) {
+          equalityName, eqInputTypes, /*constantInputs=*/{}, config)) {
     eqFunction = std::move(vectorEq->first);
     eqMetadata = std::move(vectorEq->second);
   } else if (
-      auto simpleEq = simpleFunctions().resolveFunction("eq", eqInputTypes)) {
+      auto simpleEq =
+          simpleFunctions().resolveFunction(equalityName, eqInputTypes)) {
     eqFunction = simpleEq->createFunction()->createVectorFunction(
         eqInputTypes, /*constantInputs=*/{}, config, /*memoryPool=*/nullptr);
     eqMetadata = simpleEq->metadata();
   } else {
     VELOX_USER_FAIL(
-        "case: no 'eq' function registered for type '{}'.",
+        "case: no '{}' function registered for type '{}'.",
+        equalityName,
         comparisonType->toString());
   }
   auto eqExpr = std::make_shared<Expr>(
@@ -150,7 +149,7 @@ ExprPtr CaseExpr::create(
       std::move(eqChildren),
       std::move(eqFunction),
       std::move(eqMetadata),
-      "eq",
+      equalityName,
       /*trackCpuUsage=*/false);
   eqExpr->computeMetadata();
 
@@ -232,7 +231,8 @@ std::string CaseExpr::toSql(std::vector<VectorPtr>* complexConstants) const {
   return sql.str();
 }
 
-// CaseCallToSpecialForm
+CaseCallToSpecialForm::CaseCallToSpecialForm(std::string equalityName)
+    : equalityName_{std::move(equalityName)} {}
 
 TypePtr CaseCallToSpecialForm::resolveType(
     const std::vector<TypePtr>& argTypes) {
@@ -367,10 +367,10 @@ ExprPtr CaseCallToSpecialForm::constructSpecialForm(
   const size_t numCases = numCasesFromInputs(compiledChildren);
 
   // Align the subject and WHEN value types by inserting CastExprs where
-  // needed so the 'eq' VectorFunction can be looked up with a single
-  // uniform type.
+  // needed so the equality function can be looked up with a single uniform
+  // type.
   //
-  // Although resolveTypeWithCorsions already computes these coercions, the
+  // Although resolveTypeWithCoercions already computes these coercions, the
   // Velox type resolver (parse::TypeResolver) never calls it. It only calls
   // resolveType, which validates THEN/ELSE types but not subject/WHEN types.
   // The resolver handles mismatches via brute-force implicit casts that
@@ -396,15 +396,13 @@ ExprPtr CaseCallToSpecialForm::constructSpecialForm(
     }
   }
 
-  // Delegate to CaseExpr::create so that the cast insertion + eq Expr
-  // construction logic lives in one place — shared with the kCase ExprKind
-  // path in ExprCompiler.
   return CaseExpr::create(
       type,
       std::move(compiledChildren),
       comparisonType,
       /*trackCpuUsage=*/false,
-      config);
+      config,
+      equalityName_);
 }
 
 namespace {
@@ -453,12 +451,12 @@ bool isGeneric(const FunctionSignature& eq) {
 } // namespace
 
 SpecialFormSignatures CaseCallToSpecialForm::signatures() const {
-  // Calls compare the subject with each WHEN value using 'eq', so the
-  // signatures follow eq's.
   std::vector<const FunctionSignature*> eqSignatures;
-  const auto vectorSignatures = getVectorFunctionSignatures("eq").value_or(
-      std::vector<FunctionSignaturePtr>{});
-  const auto simpleSignatures = simpleFunctions().getFunctionSignatures("eq");
+  const auto vectorSignatures =
+      getVectorFunctionSignatures(equalityName_)
+          .value_or(std::vector<FunctionSignaturePtr>{});
+  const auto simpleSignatures =
+      simpleFunctions().getFunctionSignatures(equalityName_);
   eqSignatures.reserve(vectorSignatures.size() + simpleSignatures.size());
   for (const auto& signature : vectorSignatures) {
     eqSignatures.push_back(signature.get());

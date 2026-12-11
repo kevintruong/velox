@@ -15,6 +15,8 @@
  */
 #pragma once
 
+#include <string>
+
 #include "velox/expression/CaseExprBase.h"
 #include "velox/expression/FunctionCallToSpecialForm.h"
 #include "velox/expression/VectorFunction.h"
@@ -37,15 +39,13 @@ namespace facebook::velox::exec {
 ///
 /// Unlike SwitchExpr, which duplicates the subject into each eq() condition
 /// (causing non-deterministic subjects like rand() to be re-evaluated per WHEN
-/// branch), CaseExpr evaluates the subject once and applies a pre-built 'eq'
-/// Expr to the cached subject vector and each WHEN value vector. Routing the
-/// comparison through the Expr layer (rather than calling the VectorFunction
-/// directly) preserves dictionary peeling, the registered eq variant's
-/// semantic differences (e.g. Spark vs Presto null-handling), and per-row
-/// error reporting via TRY.
+/// branch), CaseExpr evaluates the subject once and applies a pre-built
+/// equality Expr to the cached subject vector and each WHEN value vector. The
+/// Expr preserves dictionary peeling, the registered comparator's null
+/// semantics, and per-row error reporting via TRY.
 class CaseExpr : public CaseExprBase {
  public:
-  /// @param eqExpr Pre-built 'eq' Expr whose children are FieldReferences
+  /// @param eqExpr Pre-built equality Expr whose children are FieldReferences
   /// over a synthetic two-column row (subject, when). Invoked at evaluation
   /// time against a RowVector populated with the cached subject and each
   /// per-iteration WHEN vector. Must not be null.
@@ -57,16 +57,15 @@ class CaseExpr : public CaseExprBase {
       RowTypePtr eqInputType,
       bool inputsSupportFlatNoNullsFastPath);
 
-  /// Builds the eq Expr (eq(field("c0"), field("c1")) over a synthetic row of
-  /// type ROW(comparisonType, comparisonType)) and constructs a CaseExpr.
-  /// Mirrors NullIfExpr::create, which builds a CastExpr and stores it on
-  /// the special form for use during evalSpecialForm.
+  /// Builds the named equality Expr over a synthetic two-column row of
+  /// type ROW(comparisonType, comparisonType) and constructs a CaseExpr.
   static ExprPtr create(
       TypePtr type,
       std::vector<ExprPtr> inputs,
       const TypePtr& comparisonType,
       bool trackCpuUsage,
-      const core::QueryConfig& config);
+      const core::QueryConfig& config,
+      const std::string& equalityName = "eq");
 
   void clearCache() override {
     CaseExprBase::clearCache();
@@ -87,7 +86,7 @@ class CaseExpr : public CaseExprBase {
       EvalCtx& context,
       VectorPtr& result) override;
 
-  // Pre-built 'eq' Expr used to compare the cached subject vector against
+  // Pre-built equality Expr used to compare the cached subject vector against
   // each WHEN value vector. Holds two FieldReferences over eqInputType_.
   const ExprPtr eqExpr_;
 
@@ -102,17 +101,20 @@ class CaseExpr : public CaseExprBase {
 
 class CaseCallToSpecialForm : public FunctionCallToSpecialForm {
  public:
+  CaseCallToSpecialForm() = default;
+
+  explicit CaseCallToSpecialForm(std::string equalityName);
+
   /// Returns the type of the first THEN clause.  Throws if:
   ///   - fewer than 3 arguments are provided,
-  ///   - THEN (and optional ELSE) clause types are inconsistent, or
-  ///   - no 'eq' function is registered for the subject / WHEN-value types.
+  ///   - THEN (and optional ELSE) clause types are inconsistent.
   TypePtr resolveType(const std::vector<TypePtr>& argTypes) override;
 
   /// Like resolveType but also fills in type coercions for the subject and WHEN
-  /// values when their types differ.  The subject and all WHEN values are
-  /// coerced to their least-common super-type so that the 'eq' VectorFunction
-  /// can be looked up with a single uniform type.  THEN/ELSE coercions follow
-  /// the same widening logic as SwitchCallToSpecialForm.
+  /// values when their types differ. The subject and all WHEN values are
+  /// coerced to their least common supertype before looking up the equality
+  /// function. THEN/ELSE coercions use the same widening logic as
+  /// SwitchCallToSpecialForm.
   TypePtr resolveTypeWithCoercions(
       const std::vector<TypePtr>& argTypes,
       std::vector<TypePtr>& coercions,
@@ -129,12 +131,14 @@ class CaseCallToSpecialForm : public FunctionCallToSpecialForm {
   }
 
   /// Returns signatures for a subject and one WHEN/THEN pair: (X,X,R) -> R for
-  /// each 'eq' signature (X,X) -> boolean, or only the one from an 'eq' that
-  /// takes a bare type variable, which covers the others. The list
-  /// is empty when no 'eq' signature compares two arguments of the same type.
-  /// It is partial: a signature can repeat only its last argument, not
-  /// WHEN/THEN pairs.
+  /// each equality signature (X,X) -> boolean, or only the one that takes a
+  /// bare type variable, which covers the others. The list is empty when no
+  /// equality signature compares two arguments of the same type. It is partial
+  /// because a signature cannot repeat WHEN/THEN pairs.
   SpecialFormSignatures signatures() const override;
+
+ private:
+  std::string equalityName_{"eq"};
 };
 
 } // namespace facebook::velox::exec
