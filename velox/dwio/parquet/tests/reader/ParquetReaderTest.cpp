@@ -1330,6 +1330,142 @@ TEST_F(ParquetReaderTest, unsignedInt32StatisticsOnWidening) {
   }
 }
 
+TEST_F(ParquetReaderTest, unsignedInt32StatisticsOnSignedProjection) {
+  namespace parquet_arrow = facebook::velox::parquet::arrow;
+  using parquet_arrow::ConvertedType;
+  using parquet_arrow::Repetition;
+  using parquet_arrow::schema::GroupNode;
+  using parquet_arrow::schema::PrimitiveNode;
+
+  struct TestCase {
+    ConvertedType::type annotation;
+    TypePtr type;
+    bool allowNarrowing{false};
+  };
+  for (const auto& [annotation, type, allowNarrowing] :
+       {TestCase{ConvertedType::kUint8, TINYINT()},
+        TestCase{ConvertedType::kUint16, SMALLINT()},
+        TestCase{ConvertedType::kUint16, TINYINT(), true}}) {
+    SCOPED_TRACE(type->toString());
+    SCOPED_TRACE(annotation);
+    constexpr int32_t kValue = 7;
+    const auto schema = std::static_pointer_cast<GroupNode>(GroupNode::make(
+        "schema",
+        Repetition::kRequired,
+        {PrimitiveNode::make(
+            "key",
+            Repetition::kRequired,
+            parquet_arrow::Type::kInt32,
+            annotation)}));
+    auto sink = parquet_arrow::createOutputStream();
+    auto writer = parquet_arrow::ParquetFileWriter::open(sink, schema);
+    static_cast<parquet_arrow::Int32Writer*>(
+        writer->appendRowGroup()->nextColumn())
+        ->writeBatch(1, nullptr, nullptr, &kValue);
+    writer->close();
+    PARQUET_ASSIGN_OR_THROW(auto data, sink->Finish());
+
+    const auto projection = ROW({"key"}, {type});
+    auto readerOptions = makeDefaultReaderOptions();
+    readerOptions.setFileSchema(projection);
+    auto parquetOptions = std::make_shared<ParquetReaderOptions>();
+    parquetOptions->setAllowInt32Narrowing(allowNarrowing);
+    readerOptions.setFormatSpecificOptions(std::move(parquetOptions));
+    auto input = std::make_unique<BufferedInput>(
+        std::make_shared<InMemoryReadFile>(data->ToString()),
+        FileIoContext{.pool = &readerOptions.memoryPool()});
+    ParquetReader reader(std::move(input), readerOptions);
+    const auto& column =
+        static_cast<const ParquetTypeWithId&>(*reader.typeWithId()->childAt(0));
+    ASSERT_TRUE(column.logicalType_.has_value());
+    ASSERT_TRUE(column.convertedType_.has_value());
+
+    const auto group = reader.fileMetaData().rowGroup(0);
+    auto chunk = group.columnChunk(0);
+    for (const bool logical : {false, true}) {
+      SCOPED_TRACE(logical);
+      auto stats = chunk.getColumnStatistics(
+          column.type(),
+          group.numRows(),
+          logical ? std::nullopt : column.convertedType_,
+          logical ? column.logicalType_ : std::nullopt,
+          type->kind());
+      const auto* integers =
+          dynamic_cast<const IntegerColumnStatistics*>(stats.get());
+      ASSERT_NE(integers, nullptr);
+      EXPECT_EQ(integers->getMinimum(), kValue);
+      EXPECT_EQ(integers->getMaximum(), kValue);
+    }
+
+    auto scanSpec = makeScanSpec(projection);
+    scanSpec->childByName("key")->setFilter(
+        std::make_shared<BigintRange>(kValue + 1, kValue + 1, false));
+    EXPECT_FALSE(common::testFilters(*scanSpec, reader));
+
+    auto options = makeRowReaderOpts(projection);
+    options.setScanSpec(scanSpec);
+    auto rowReader = reader.createRowReader(options);
+    VectorPtr output = BaseVector::create(projection, 0, leafPool_.get());
+    EXPECT_EQ(rowReader->next(1, output), 0);
+    dwio::common::RuntimeStats runtimeStats;
+    rowReader->updateRuntimeStats(runtimeStats);
+    EXPECT_EQ(runtimeStats.skippedStrides, 1);
+    EXPECT_EQ(runtimeStats.processedStrides, 0);
+  }
+}
+
+TEST_F(
+    ParquetReaderTest,
+    unsignedInt32StatisticsValidateSignedProjectionBounds) {
+  const auto encode = [](int32_t value) {
+    return std::string(reinterpret_cast<const char*>(&value), sizeof(value));
+  };
+  const auto signedMax = std::numeric_limits<int8_t>::max();
+  struct TestCase {
+    std::optional<std::string> min;
+    std::optional<std::string> max;
+    bool keepBounds;
+  };
+  for (const auto& [min, max, keepBounds] :
+       {TestCase{encode(0), encode(signedMax), true},
+        TestCase{encode(0), encode(signedMax + 1), false},
+        TestCase{std::nullopt, encode(signedMax), false},
+        TestCase{encode(0), std::nullopt, false},
+        TestCase{"x", encode(signedMax), false},
+        TestCase{encode(-1), encode(signedMax), false},
+        TestCase{encode(0), encode(256), false},
+        TestCase{encode(6), encode(5), false}}) {
+    thrift::ColumnChunk column;
+    auto& metadata = column.meta_data().ensure();
+    metadata.type() = thrift::Type::INT32;
+    auto& statistics = metadata.statistics().ensure();
+    statistics.null_count() = 1;
+    if (min) {
+      statistics.min_value() = *min;
+    }
+    if (max) {
+      statistics.max_value() = *max;
+    }
+    const auto stats = ColumnChunkMetaDataPtr(&column).getColumnStatistics(
+        TINYINT(),
+        2,
+        thrift::ConvertedType::UINT_8,
+        std::nullopt,
+        TypeKind::TINYINT);
+    const auto* integers =
+        dynamic_cast<const IntegerColumnStatistics*>(stats.get());
+    ASSERT_NE(integers, nullptr);
+    EXPECT_EQ(integers->hasNull(), true);
+    EXPECT_EQ(integers->getNumberOfValues(), 1);
+    EXPECT_EQ(
+        integers->getMinimum(),
+        keepBounds ? std::optional{int64_t{0}} : std::nullopt);
+    EXPECT_EQ(
+        integers->getMaximum(),
+        keepBounds ? std::optional<int64_t>{signedMax} : std::nullopt);
+  }
+}
+
 TEST_F(ParquetReaderTest, parseDate) {
   // date.parquet holds a single column (date: DATE) and
   // 25 rows.

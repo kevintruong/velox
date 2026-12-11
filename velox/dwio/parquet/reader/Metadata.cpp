@@ -329,10 +329,15 @@ std::unique_ptr<dwio::common::ColumnStatistics> buildColumnStatisticsFromThrift(
             narrowUnsignedMax(convertedType, logicalType)) {
       std::optional<int64_t> minimum;
       std::optional<int64_t> maximum;
-      // For narrow signed reads, conversion can wrap around and change the
-      // order. Keep the null counts but withhold bounds unless the entire
-      // unsigned domain fits in the requested type.
-      if (requestedKind == TypeKind::BIGINT ||
+      std::optional<int64_t> signedMax;
+      if (requestedKind == TypeKind::TINYINT) {
+        signedMax = std::numeric_limits<int8_t>::max();
+      } else if (
+          requestedKind == TypeKind::SMALLINT &&
+          *unsignedMax == std::numeric_limits<uint16_t>::max()) {
+        signedMax = std::numeric_limits<int16_t>::max();
+      }
+      if (signedMax || requestedKind == TypeKind::BIGINT ||
           requestedKind == TypeKind::INTEGER ||
           (requestedKind == TypeKind::SMALLINT &&
            *unsignedMax <= std::numeric_limits<int16_t>::max())) {
@@ -340,7 +345,10 @@ std::unique_ptr<dwio::common::ColumnStatistics> buildColumnStatisticsFromThrift(
             getMin<std::string>(columnChunkStats), *unsignedMax);
         maximum = decodeNarrowUnsignedBound(
             getMax<std::string>(columnChunkStats), *unsignedMax);
-        if (minimum && maximum && *minimum > *maximum) {
+        // When the unsigned domain exceeds the signed target, a read can
+        // wrap. Both bounds must establish that every non-null value fits.
+        if ((minimum && maximum && *minimum > *maximum) ||
+            (signedMax && (!minimum || !maximum || *maximum > *signedMax))) {
           minimum.reset();
           maximum.reset();
         }
