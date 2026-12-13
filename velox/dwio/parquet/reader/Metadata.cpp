@@ -234,7 +234,7 @@ inline std::optional<std::string> getMax(
 }
 
 // The logical annotation takes precedence over the legacy converted type.
-std::optional<int32_t> narrowUnsignedMax(
+std::optional<uint32_t> unsignedInt32Max(
     std::optional<thrift::ConvertedType> convertedType,
     const std::optional<thrift::LogicalType>& logicalType) {
   if (logicalType) {
@@ -247,6 +247,8 @@ std::optional<int32_t> narrowUnsignedMax(
         return std::numeric_limits<uint8_t>::max();
       case 16:
         return std::numeric_limits<uint16_t>::max();
+      case 32:
+        return std::numeric_limits<uint32_t>::max();
       default:
         return std::nullopt;
     }
@@ -257,18 +259,21 @@ std::optional<int32_t> narrowUnsignedMax(
   if (convertedType == thrift::ConvertedType::UINT_16) {
     return std::numeric_limits<uint16_t>::max();
   }
+  if (convertedType == thrift::ConvertedType::UINT_32) {
+    return std::numeric_limits<uint32_t>::max();
+  }
   return std::nullopt;
 }
 
-std::optional<int64_t> decodeNarrowUnsignedBound(
+std::optional<int64_t> decodeUnsignedBound(
     const std::optional<std::string>& bytes,
-    int32_t maximum) {
+    uint32_t maximum) {
   if (!bytes || bytes->size() != sizeof(int32_t)) {
     return std::nullopt;
   }
-  // Parquet encodes both UINT_8 and UINT_16 bounds as physical INT32.
-  const auto value = load<int32_t>(bytes->data());
-  if (value < 0 || value > maximum) {
+  // Zero-extend the physical INT32 just as getUnsignedIntValues does.
+  const auto value = load<uint32_t>(bytes->data());
+  if (value > maximum) {
     return std::nullopt;
   }
   return value;
@@ -325,30 +330,37 @@ std::unique_ptr<dwio::common::ColumnStatistics> buildColumnStatisticsFromThrift(
       : std::nullopt;
 
   if (physicalType == thrift::Type::INT32) {
-    if (const auto unsignedMax =
-            narrowUnsignedMax(convertedType, logicalType)) {
+    if (const auto unsignedMax = unsignedInt32Max(convertedType, logicalType)) {
       std::optional<int64_t> minimum;
       std::optional<int64_t> maximum;
       std::optional<int64_t> signedMax;
       if (requestedKind == TypeKind::TINYINT) {
         signedMax = std::numeric_limits<int8_t>::max();
-      } else if (
-          requestedKind == TypeKind::SMALLINT &&
-          *unsignedMax == std::numeric_limits<uint16_t>::max()) {
+      } else if (requestedKind == TypeKind::SMALLINT) {
         signedMax = std::numeric_limits<int16_t>::max();
+      } else if (requestedKind == TypeKind::INTEGER) {
+        signedMax = std::numeric_limits<int32_t>::max();
+      } else if (requestedKind == TypeKind::BIGINT) {
+        signedMax = std::numeric_limits<int64_t>::max();
       }
-      if (signedMax || requestedKind == TypeKind::BIGINT ||
-          requestedKind == TypeKind::INTEGER ||
-          (requestedKind == TypeKind::SMALLINT &&
-           *unsignedMax <= std::numeric_limits<int16_t>::max())) {
-        minimum = decodeNarrowUnsignedBound(
-            getMin<std::string>(columnChunkStats), *unsignedMax);
-        maximum = decodeNarrowUnsignedBound(
-            getMax<std::string>(columnChunkStats), *unsignedMax);
+      const bool isUint32 =
+          *unsignedMax == std::numeric_limits<uint32_t>::max();
+      // The reader only zero-extends UINT_32 with a logical annotation.
+      // Deprecated min/max use signed order, which can differ for UINT_32.
+      if (signedMax && (!isUint32 || logicalType)) {
+        minimum = decodeUnsignedBound(
+            isUint32 ? columnChunkStats.min_value().to_optional()
+                     : getMin<std::string>(columnChunkStats),
+            *unsignedMax);
+        maximum = decodeUnsignedBound(
+            isUint32 ? columnChunkStats.max_value().to_optional()
+                     : getMax<std::string>(columnChunkStats),
+            *unsignedMax);
         // When the unsigned domain exceeds the signed target, a read can
         // wrap. Both bounds must establish that every non-null value fits.
         if ((minimum && maximum && *minimum > *maximum) ||
-            (signedMax && (!minimum || !maximum || *maximum > *signedMax))) {
+            (*unsignedMax > *signedMax &&
+             (!minimum || !maximum || *maximum > *signedMax))) {
           minimum.reset();
           maximum.reset();
         }
