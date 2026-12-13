@@ -16,16 +16,10 @@
 #include "velox/functions/prestosql/Comparisons.h"
 #include <folly/ScopeGuard.h>
 #include <string>
-#include <type_traits>
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/testutil/OptionalEmpty.h"
-#include "velox/expression/CaseExpr.h"
-#include "velox/expression/FieldReference.h"
-#include "velox/expression/RegisterSpecialForm.h"
 #include "velox/expression/SimpleFunctionRegistry.h"
-#include "velox/expression/SpecialFormRegistry.h"
 #include "velox/expression/VectorFunction.h"
-#include "velox/functions/Registerer.h"
 #include "velox/functions/Udf.h"
 #include "velox/functions/lib/RegistrationHelpers.h"
 #include "velox/functions/prestosql/registration/RegistrationFunctions.h"
@@ -854,32 +848,6 @@ TEST_F(ComparisonsTest, caseSignatures) {
   EXPECT_FALSE(complete);
 }
 
-TEST_F(ComparisonsTest, caseFactory) {
-  using Factory = exec::ExprPtr (*)(
-      TypePtr,
-      std::vector<exec::ExprPtr>,
-      const TypePtr&,
-      bool,
-      const core::QueryConfig&);
-  auto create = &exec::CaseExpr::create;
-  static_assert(std::is_same_v<decltype(create), Factory>);
-  static_assert(std::is_same_v<
-                decltype(&exec::registerFunctionCallToSpecialForms),
-                void (*)()>);
-  static_assert(std::is_invocable_v<
-                decltype(&exec::getVectorFunctionWithMetadata),
-                const std::string&,
-                const std::vector<TypePtr>&,
-                const std::vector<VectorPtr>&,
-                const core::QueryConfig&>);
-
-  const auto field = std::make_shared<exec::FieldReference>(
-      BIGINT(), std::vector<exec::ExprPtr>{}, "c0");
-  const auto expr = create(
-      BIGINT(), {field, field, field}, BIGINT(), false, core::QueryConfig{{}});
-  EXPECT_EQ(expr->name(), "case");
-}
-
 TEST_F(ComparisonsTest, prefixedCase) {
   const std::string prefix = "presto.default.";
   functions::prestosql::registerComparisonFunctions(prefix);
@@ -887,8 +855,10 @@ TEST_F(ComparisonsTest, prefixedCase) {
   options_.functionPrefix = prefix;
 
   // Require the CASE form to look up the qualified equality function.
-  const auto restoreEquality = folly::makeGuard(
-      [] { functions::prestosql::registerComparisonFunctions(); });
+  const auto restorePresto = folly::makeGuard([] {
+    functions::prestosql::registerComparisonFunctions();
+    functions::prestosql::registerGeneralFunctions();
+  });
   exec::vectorFunctionFactories().wlock()->erase("eq");
   exec::mutableSimpleFunctions().removeFunction("eq");
 
@@ -898,30 +868,10 @@ TEST_F(ComparisonsTest, prefixedCase) {
       makeFlatVector<int64_t>({10, 20, 30, 30}),
       evaluate("CASE c0 WHEN 1 THEN 10 WHEN 2 THEN 20 ELSE 30 END", input));
 
-  const auto [signatures, complete] =
-      getSpecialFormSignatureStrings(prefix + "case");
+  const auto [signatures, complete] = getSpecialFormSignatureStrings("case");
   EXPECT_EQ(
       signatures,
       (std::unordered_set<std::string>{"(__user_T1,__user_T1,R) -> R"}));
-  EXPECT_FALSE(complete);
-}
-
-TEST_F(ComparisonsTest, prefixedCasePreservesUnqualifiedCase) {
-  const auto restoreCase = folly::makeGuard([] {
-    exec::registerFunctionCallToSpecialForm(
-        "case", std::make_unique<exec::CaseCallToSpecialForm>());
-    exec::mutableSimpleFunctions().removeFunction("case_test_eq");
-  });
-  registerFunction<functions::EqFunction, bool, int64_t, int64_t>(
-      {"case_test_eq"});
-  exec::registerFunctionCallToSpecialForm(
-      "case", exec::makeNamedCaseCallToSpecialForm("case", "case_test_eq"));
-
-  functions::prestosql::registerGeneralFunctions("presto.default.");
-
-  const auto [signatures, complete] = getSpecialFormSignatureStrings("case");
-  EXPECT_EQ(
-      signatures, (std::unordered_set<std::string>{"(bigint,bigint,R) -> R"}));
   EXPECT_FALSE(complete);
 }
 

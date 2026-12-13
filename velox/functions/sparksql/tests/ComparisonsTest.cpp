@@ -17,9 +17,9 @@
 #include <folly/ScopeGuard.h>
 
 #include "velox/common/base/tests/GTestUtils.h"
-#include "velox/expression/RegisterSpecialForm.h"
-#include "velox/functions/Registerer.h"
-#include "velox/functions/prestosql/Comparisons.h"
+#include "velox/expression/SimpleFunctionRegistry.h"
+#include "velox/expression/VectorFunction.h"
+#include "velox/functions/sparksql/registration/Register.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 
 #include <velox/vector/SimpleVector.h>
@@ -436,48 +436,28 @@ TEST_F(ComparisonsTest, simpleCaseUsesSparkEquality) {
   auto result =
       evaluate("case c0 when c1 then 1 when c2 then 2 else 0 end", input);
   velox::test::assertEqualVectors(makeFlatVector<int64_t>({1, 2, 0}), result);
-
-  auto singleWhen = evaluate("case c0 when c1 then 1 else 0 end", input);
-  velox::test::assertEqualVectors(
-      makeFlatVector<int64_t>({1, 0, 0}), singleWhen);
 }
 
-TEST_F(ComparisonsTest, qualifiedCaseSqlRoundTrip) {
-  const std::string prefix = "presto_replay.";
-  const auto caseName = prefix + "case";
-  const auto equalityName = prefix + "eq";
+TEST_F(ComparisonsTest, prefixedCase) {
   const auto restoreSpark =
       folly::makeGuard([] { sparksql::registerFunctions(""); });
-  registerFunction<functions::EqFunction, bool, Generic<T1>, Generic<T1>>(
-      {equalityName});
-  exec::registerFunctionCallToSpecialFormsWithCase(caseName, equalityName);
+  options_.functionPrefix = "spark.";
+  sparksql::registerFunctions(options_.functionPrefix);
 
-  const auto input = makeRowVector(
-      {makeArrayVectorFromJson<int64_t>({"[null]"}),
-       makeArrayVectorFromJson<int64_t>({"[null]"}),
-       makeArrayVectorFromJson<int64_t>({"[0]"})});
-  const auto inputType = asRowType(input->type());
-  constexpr auto sql = "CASE c0 WHEN c1 THEN 1 WHEN c2 THEN 2 ELSE 0 END";
+  // Only the prefixed equality function should be available.
+  exec::vectorFunctionFactories().wlock()->erase("equalto");
+  exec::mutableSimpleFunctions().removeFunction("equalto");
 
-  options_.functionPrefix = prefix;
-  const auto prestoCall = makeTypedExpr(sql, inputType);
-  options_.functionPrefix.clear();
-  const auto sparkCall = makeTypedExpr(sql, inputType);
-  exec::ExprSet exprSet({prestoCall, sparkCall}, &execCtx_);
+  const auto [signatures, complete] = getSpecialFormSignatureStrings("case");
+  EXPECT_EQ(
+      signatures,
+      (std::unordered_set<std::string>{"(__user_T1,__user_T1,R) -> R"}));
+  EXPECT_FALSE(complete);
 
-  EXPECT_EQ(exprSet.expr(0)->name(), caseName);
-  const auto prestoSql = exprSet.expr(0)->toSql();
-  EXPECT_TRUE(prestoSql.starts_with("\"" + caseName + "\"(")) << prestoSql;
-
-  const auto sparkSql = exprSet.expr(1)->toSql();
-  EXPECT_TRUE(sparkSql.starts_with("CASE ")) << sparkSql;
-
-  // Spark matches null array elements. Presto treats the match as unknown.
-  const auto prestoExpected = makeFlatVector<int64_t>({0});
-  const auto sparkExpected = makeFlatVector<int64_t>({1});
-  velox::test::assertEqualVectors(prestoExpected, evaluate(prestoCall, input));
-  velox::test::assertEqualVectors(sparkExpected, evaluate(sparkSql, input));
-  velox::test::assertEqualVectors(prestoExpected, evaluate(prestoSql, input));
+  const auto input = makeRowVector({makeFlatVector<int64_t>({1, 2, 3})});
+  auto result =
+      evaluate("case c0 when 1 then 10 when 2 then 20 else 0 end", input);
+  velox::test::assertEqualVectors(makeFlatVector<int64_t>({10, 20, 0}), result);
 }
 
 TEST_F(ComparisonsTest, between) {
