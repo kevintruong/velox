@@ -135,6 +135,20 @@ target_link_libraries(
   GTest::gtest_main
 )
 
+if(${VELOX_ENABLE_PRESTO_FUNCTIONS})
+  # Isolate the process-wide registration of both dialects from other Spark tests.
+  add_executable(velox_case_registration_test CaseRegistrationTest.cpp Main.cpp)
+  add_test(velox_case_registration_test velox_case_registration_test)
+  target_link_libraries(
+    velox_case_registration_test
+    velox_functions_test_lib
+    velox_functions_prestosql
+    velox_functions_spark
+    GTest::gtest
+    GTest::gmock
+  )
+endif()
+
 velox_add_library(velox_array_sort_test_lib INTERFACE HEADERS ArraySortTestData.h)
 
 velox_add_library(velox_spark_function_base INTERFACE HEADERS SparkFunctionBaseTest.h)
