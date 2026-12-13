@@ -1232,12 +1232,14 @@ TEST_F(ParquetReaderTest, unsignedInt32StatisticsOnWidening) {
 
   struct TestCase {
     ConvertedType::type annotation;
-    int32_t value;
+    int64_t value;
     TypePtr narrowType;
   };
   for (const auto& [annotation, value, narrowType] :
        {TestCase{ConvertedType::kUint8, 255, TINYINT()},
-        TestCase{ConvertedType::kUint16, 65535, SMALLINT()}}) {
+        TestCase{ConvertedType::kUint16, 65535, SMALLINT()},
+        TestCase{ConvertedType::kUint32, 2147483648LL, INTEGER()},
+        TestCase{ConvertedType::kUint32, 4294967295LL, INTEGER()}}) {
     SCOPED_TRACE(value);
     const auto schema = std::static_pointer_cast<GroupNode>(GroupNode::make(
         "schema",
@@ -1249,9 +1251,10 @@ TEST_F(ParquetReaderTest, unsignedInt32StatisticsOnWidening) {
             annotation)}));
     auto sink = parquet_arrow::createOutputStream();
     auto writer = parquet_arrow::ParquetFileWriter::open(sink, schema);
+    const auto physicalValue = static_cast<int32_t>(value);
     static_cast<parquet_arrow::Int32Writer*>(
         writer->appendRowGroup()->nextColumn())
-        ->writeBatch(1, nullptr, nullptr, &value);
+        ->writeBatch(1, nullptr, nullptr, &physicalValue);
     writer->close();
     PARQUET_ASSIGN_OR_THROW(auto data, sink->Finish());
 
@@ -1288,16 +1291,29 @@ TEST_F(ParquetReaderTest, unsignedInt32StatisticsOnWidening) {
         std::nullopt,
         column.logicalType_,
         TypeKind::BIGINT));
-    expectBounds(chunk.getColumnStatistics(
+    const auto expectNoBounds = [](const auto& stats) {
+      const auto* integers =
+          dynamic_cast<const IntegerColumnStatistics*>(stats.get());
+      ASSERT_NE(integers, nullptr);
+      EXPECT_FALSE(integers->getMinimum().has_value());
+      EXPECT_FALSE(integers->getMaximum().has_value());
+    };
+    auto legacyStats = chunk.getColumnStatistics(
         narrowType,
         group.numRows(),
         column.convertedType_,
         std::nullopt,
-        TypeKind::BIGINT));
+        TypeKind::BIGINT);
+    if (annotation == ConvertedType::kUint32) {
+      // Only a logical unsigned annotation triggers zero extension on read.
+      expectNoBounds(legacyStats);
+    } else {
+      expectBounds(legacyStats);
+    }
 
     auto bloom = std::make_shared<BigintValuesUsingBloomFilter>(1, false);
     bloom->insert(value);
-    ASSERT_FALSE(bloom->testInt64(-1));
+    ASSERT_FALSE(bloom->testInt64(physicalValue < 0 ? physicalValue : -1));
     const auto expected =
         makeNamedRowVector("key", makeFlatVector<int64_t>({value}));
     for (const FilterPtr& filter :
@@ -1322,11 +1338,7 @@ TEST_F(ParquetReaderTest, unsignedInt32StatisticsOnWidening) {
     auto narrowReader = makeReader(ROW({"key"}, {narrowType}));
     auto narrowStats = narrowReader.columnStatistics(
         narrowReader.typeWithId()->childAt(0)->id());
-    auto* narrowIntegers =
-        dynamic_cast<IntegerColumnStatistics*>(narrowStats.get());
-    ASSERT_NE(narrowIntegers, nullptr);
-    EXPECT_FALSE(narrowIntegers->getMinimum().has_value());
-    EXPECT_FALSE(narrowIntegers->getMaximum().has_value());
+    expectNoBounds(narrowStats);
   }
 }
 
