@@ -17,8 +17,7 @@
 #include <folly/ScopeGuard.h>
 
 #include "velox/common/base/tests/GTestUtils.h"
-#include "velox/expression/SimpleFunctionRegistry.h"
-#include "velox/expression/VectorFunction.h"
+#include "velox/functions/FunctionRegistry.h"
 #include "velox/functions/sparksql/registration/Register.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 
@@ -439,14 +438,21 @@ TEST_F(ComparisonsTest, simpleCaseUsesSparkEquality) {
 }
 
 TEST_F(ComparisonsTest, prefixedCase) {
-  const auto restoreSpark =
-      folly::makeGuard([] { sparksql::registerFunctions(""); });
-  options_.functionPrefix = "spark.";
-  sparksql::registerFunctions(options_.functionPrefix);
+  const std::string prefix = "case_test_spark.";
+  ASSERT_TRUE(getFunctionSignatures(prefix + "equalto").empty());
+  const auto restoreSpark = folly::makeGuard([&prefix] {
+    for (const auto& [name, _] : getFunctionSignatures()) {
+      if (name.starts_with(prefix)) {
+        removeFunction(name);
+      }
+    }
+    sparksql::registerFunctions();
+  });
 
-  // Only the prefixed equality function should be available.
-  exec::vectorFunctionFactories().wlock()->erase("equalto");
-  exec::mutableSimpleFunctions().removeFunction("equalto");
+  options_.functionPrefix = prefix;
+  sparksql::registerFunctions(prefix);
+  // Require CASE to use the prefixed equality function.
+  removeFunction("equalto");
 
   const auto [signatures, complete] = getSpecialFormSignatureStrings("case");
   EXPECT_EQ(

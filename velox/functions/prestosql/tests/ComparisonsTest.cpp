@@ -18,8 +18,7 @@
 #include <string>
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/testutil/OptionalEmpty.h"
-#include "velox/expression/SimpleFunctionRegistry.h"
-#include "velox/expression/VectorFunction.h"
+#include "velox/functions/FunctionRegistry.h"
 #include "velox/functions/Udf.h"
 #include "velox/functions/lib/RegistrationHelpers.h"
 #include "velox/functions/prestosql/registration/RegistrationFunctions.h"
@@ -849,18 +848,23 @@ TEST_F(ComparisonsTest, caseSignatures) {
 }
 
 TEST_F(ComparisonsTest, prefixedCase) {
-  const std::string prefix = "presto.default.";
-  functions::prestosql::registerComparisonFunctions(prefix);
-  functions::prestosql::registerGeneralFunctions(prefix);
-  options_.functionPrefix = prefix;
-
-  // Require the CASE form to look up the qualified equality function.
-  const auto restorePresto = folly::makeGuard([] {
+  const std::string prefix = "case_test_presto.default.";
+  ASSERT_TRUE(getFunctionSignatures(prefix + "eq").empty());
+  const auto restorePresto = folly::makeGuard([&prefix] {
+    for (const auto& [name, _] : getFunctionSignatures()) {
+      if (name.starts_with(prefix)) {
+        removeFunction(name);
+      }
+    }
     functions::prestosql::registerComparisonFunctions();
     functions::prestosql::registerGeneralFunctions();
   });
-  exec::vectorFunctionFactories().wlock()->erase("eq");
-  exec::mutableSimpleFunctions().removeFunction("eq");
+
+  options_.functionPrefix = prefix;
+  functions::prestosql::registerComparisonFunctions(prefix);
+  functions::prestosql::registerGeneralFunctions(prefix);
+  // Require CASE to use the prefixed equality function.
+  removeFunction("eq");
 
   const auto input =
       makeRowVector({makeNullableFlatVector<int64_t>({1, 2, 3, std::nullopt})});
