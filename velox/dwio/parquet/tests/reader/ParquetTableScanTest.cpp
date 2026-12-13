@@ -2498,22 +2498,26 @@ TEST_F(ParquetTableScanTest, unsignedFilePruningUsesScanProjection) {
         .split(makeSplit(file->getPath()))
         .assertResults(makeRowVector({"c0"}, {narrowValue}));
 
-    const auto expectSplit =
-        [&](const TypePtr& type, int64_t key, bool expectedSkipped) {
-          SCOPED_TRACE(key);
-          std::shared_ptr<Task> task;
+    const auto scan = [&](const TypePtr& type, int64_t key, bool skipped) {
+      SCOPED_TRACE(key);
+      std::shared_ptr<Task> task;
+      auto rows =
           AssertQueryBuilder(project(type, {"c0 = " + std::to_string(key)}))
               .split(makeSplit(file->getPath()))
               .copyResults(pool_.get(), task);
-          auto stats =
-              task->taskStats().pipelineStats[0].operatorStats[0].runtimeStats;
-          EXPECT_EQ(stats["skippedSplits"].sum, expectedSkipped);
-          EXPECT_EQ(stats["processedSplits"].sum, !expectedSkipped);
-        };
-    // The widened bounds cannot prove that the narrow value misses the file.
-    expectSplit(narrowType, -1, false);
-    expectSplit(BIGINT(), value, false);
-    expectSplit(BIGINT(), value - 1, true);
+      auto stats =
+          task->taskStats().pipelineStats[0].operatorStats[0].runtimeStats;
+      EXPECT_EQ(stats["skippedSplits"].sum, skipped);
+      EXPECT_EQ(stats["processedSplits"].sum, !skipped);
+      return rows;
+    };
+    // Check split pruning only for the wrapped value. Row filtering before
+    // narrowing is tracked separately in #21134.
+    scan(narrowType, -1, false);
+    assertEqualVectors(
+        makeRowVector({"c0"}, {makeFlatVector<int64_t>({value})}),
+        scan(BIGINT(), value, false));
+    EXPECT_EQ(scan(BIGINT(), value - 1, true)->size(), 0);
   }
 }
 

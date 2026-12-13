@@ -46,6 +46,48 @@ using namespace facebook::velox::parquet;
 
 class ParquetReaderTest : public ParquetTestBase {
  public:
+  static std::string writeUnsignedValue(
+      facebook::velox::parquet::arrow::ConvertedType::type annotation,
+      int32_t value) {
+    namespace parquet_arrow = facebook::velox::parquet::arrow;
+    using parquet_arrow::Repetition;
+    using parquet_arrow::schema::GroupNode;
+    using parquet_arrow::schema::PrimitiveNode;
+
+    const auto schema = std::static_pointer_cast<GroupNode>(GroupNode::make(
+        "schema",
+        Repetition::kRequired,
+        {PrimitiveNode::make(
+            "key",
+            Repetition::kRequired,
+            parquet_arrow::Type::kInt32,
+            annotation)}));
+    auto sink = parquet_arrow::createOutputStream();
+    auto writer = parquet_arrow::ParquetFileWriter::open(sink, schema);
+    static_cast<parquet_arrow::Int32Writer*>(
+        writer->appendRowGroup()->nextColumn())
+        ->writeBatch(1, nullptr, nullptr, &value);
+    writer->close();
+    PARQUET_ASSIGN_OR_THROW(auto data, sink->Finish());
+
+    return data->ToString();
+  }
+
+  ParquetReader makeUnsignedReader(
+      const std::string& data,
+      const RowTypePtr& projection,
+      bool allowNarrowing = false) {
+    auto readerOptions = makeDefaultReaderOptions();
+    readerOptions.setFileSchema(projection);
+    auto parquetOptions = std::make_shared<ParquetReaderOptions>();
+    parquetOptions->setAllowInt32Narrowing(allowNarrowing);
+    readerOptions.setFormatSpecificOptions(std::move(parquetOptions));
+    auto input = std::make_unique<BufferedInput>(
+        std::make_shared<InMemoryReadFile>(data),
+        FileIoContext{.pool = &readerOptions.memoryPool()});
+    return ParquetReader(std::move(input), readerOptions);
+  }
+
   struct RepDefSourceInfo {
     uint32_t column;
     TypeKind kind;
@@ -1223,12 +1265,8 @@ TEST_F(ParquetReaderTest, parseUnsignedInt5) {
   assertReadWithExpected("uint.parquet", rowType, expected);
 }
 
-TEST_F(ParquetReaderTest, unsignedInt32StatisticsOnWidening) {
-  namespace parquet_arrow = facebook::velox::parquet::arrow;
-  using parquet_arrow::ConvertedType;
-  using parquet_arrow::Repetition;
-  using parquet_arrow::schema::GroupNode;
-  using parquet_arrow::schema::PrimitiveNode;
+TEST_F(ParquetReaderTest, unsignedSmallIntegerStatisticsOnWidening) {
+  using facebook::velox::parquet::arrow::ConvertedType;
 
   struct TestCase {
     ConvertedType::type annotation;
@@ -1239,33 +1277,10 @@ TEST_F(ParquetReaderTest, unsignedInt32StatisticsOnWidening) {
        {TestCase{ConvertedType::kUint8, 255, TINYINT()},
         TestCase{ConvertedType::kUint16, 65535, SMALLINT()}}) {
     SCOPED_TRACE(value);
-    const auto schema = std::static_pointer_cast<GroupNode>(GroupNode::make(
-        "schema",
-        Repetition::kRequired,
-        {PrimitiveNode::make(
-            "key",
-            Repetition::kRequired,
-            parquet_arrow::Type::kInt32,
-            annotation)}));
-    auto sink = parquet_arrow::createOutputStream();
-    auto writer = parquet_arrow::ParquetFileWriter::open(sink, schema);
-    static_cast<parquet_arrow::Int32Writer*>(
-        writer->appendRowGroup()->nextColumn())
-        ->writeBatch(1, nullptr, nullptr, &value);
-    writer->close();
-    PARQUET_ASSIGN_OR_THROW(auto data, sink->Finish());
-
-    auto makeReader = [&](const RowTypePtr& rowType) {
-      auto readerOptions = makeDefaultReaderOptions();
-      readerOptions.setFileSchema(rowType);
-      auto file = std::make_shared<InMemoryReadFile>(data->ToString());
-      auto input = std::make_unique<BufferedInput>(
-          file, FileIoContext{.pool = &readerOptions.memoryPool()});
-      return ParquetReader(std::move(input), readerOptions);
-    };
+    const auto data = writeUnsignedValue(annotation, value);
 
     const auto wideType = ROW({"key"}, {BIGINT()});
-    auto reader = makeReader(wideType);
+    auto reader = makeUnsignedReader(data, wideType);
     ASSERT_EQ(reader.fileMetaData().numRowGroups(), 1);
     const auto& column =
         static_cast<const ParquetTypeWithId&>(*reader.typeWithId()->childAt(0));
@@ -1304,7 +1319,7 @@ TEST_F(ParquetReaderTest, unsignedInt32StatisticsOnWidening) {
          {FilterPtr(std::make_shared<BigintRange>(value, value, false)),
           FilterPtr(bloom)}) {
       SCOPED_TRACE(filter->kindName());
-      auto filterReader = makeReader(wideType);
+      auto filterReader = makeUnsignedReader(data, wideType);
       auto scanSpec = makeScanSpec(wideType);
       scanSpec->childByName("key")->setFilter(filter);
       EXPECT_TRUE(common::testFilters(*scanSpec, filterReader));
@@ -1319,7 +1334,7 @@ TEST_F(ParquetReaderTest, unsignedInt32StatisticsOnWidening) {
       EXPECT_EQ(runtimeStats.processedStrides, 1);
     }
 
-    auto narrowReader = makeReader(ROW({"key"}, {narrowType}));
+    auto narrowReader = makeUnsignedReader(data, ROW({"key"}, {narrowType}));
     auto narrowStats = narrowReader.columnStatistics(
         narrowReader.typeWithId()->childAt(0)->id());
     auto* narrowIntegers =
@@ -1330,12 +1345,8 @@ TEST_F(ParquetReaderTest, unsignedInt32StatisticsOnWidening) {
   }
 }
 
-TEST_F(ParquetReaderTest, unsignedInt32StatisticsOnSignedProjection) {
-  namespace parquet_arrow = facebook::velox::parquet::arrow;
-  using parquet_arrow::ConvertedType;
-  using parquet_arrow::Repetition;
-  using parquet_arrow::schema::GroupNode;
-  using parquet_arrow::schema::PrimitiveNode;
+TEST_F(ParquetReaderTest, unsignedSmallIntegerStatisticsOnSignedProjection) {
+  using facebook::velox::parquet::arrow::ConvertedType;
 
   struct TestCase {
     ConvertedType::type annotation;
@@ -1349,32 +1360,9 @@ TEST_F(ParquetReaderTest, unsignedInt32StatisticsOnSignedProjection) {
     SCOPED_TRACE(type->toString());
     SCOPED_TRACE(annotation);
     constexpr int32_t kValue = 7;
-    const auto schema = std::static_pointer_cast<GroupNode>(GroupNode::make(
-        "schema",
-        Repetition::kRequired,
-        {PrimitiveNode::make(
-            "key",
-            Repetition::kRequired,
-            parquet_arrow::Type::kInt32,
-            annotation)}));
-    auto sink = parquet_arrow::createOutputStream();
-    auto writer = parquet_arrow::ParquetFileWriter::open(sink, schema);
-    static_cast<parquet_arrow::Int32Writer*>(
-        writer->appendRowGroup()->nextColumn())
-        ->writeBatch(1, nullptr, nullptr, &kValue);
-    writer->close();
-    PARQUET_ASSIGN_OR_THROW(auto data, sink->Finish());
-
     const auto projection = ROW({"key"}, {type});
-    auto readerOptions = makeDefaultReaderOptions();
-    readerOptions.setFileSchema(projection);
-    auto parquetOptions = std::make_shared<ParquetReaderOptions>();
-    parquetOptions->setAllowInt32Narrowing(allowNarrowing);
-    readerOptions.setFormatSpecificOptions(std::move(parquetOptions));
-    auto input = std::make_unique<BufferedInput>(
-        std::make_shared<InMemoryReadFile>(data->ToString()),
-        FileIoContext{.pool = &readerOptions.memoryPool()});
-    ParquetReader reader(std::move(input), readerOptions);
+    auto reader = makeUnsignedReader(
+        writeUnsignedValue(annotation, kValue), projection, allowNarrowing);
     const auto& column =
         static_cast<const ParquetTypeWithId&>(*reader.typeWithId()->childAt(0));
     ASSERT_TRUE(column.logicalType_.has_value());
@@ -1414,9 +1402,7 @@ TEST_F(ParquetReaderTest, unsignedInt32StatisticsOnSignedProjection) {
   }
 }
 
-TEST_F(
-    ParquetReaderTest,
-    unsignedInt32StatisticsValidateSignedProjectionBounds) {
+TEST_F(ParquetReaderTest, unsignedSmallIntegerStatisticsValidateBounds) {
   const auto encode = [](int32_t value) {
     return std::string(reinterpret_cast<const char*>(&value), sizeof(value));
   };
