@@ -23,6 +23,45 @@
 #include "velox/dwio/parquet/thrift/ParquetThrift.h"
 #include "velox/type/DecimalUtil.h"
 
+namespace facebook::velox::common {
+
+// Column visitors retain physical INT32 values. Apply the filter in the same
+// unsigned domain that getUnsignedIntValues produces for a BIGINT projection.
+struct ParquetUInt32Filter {
+  static constexpr bool deterministic = Filter::deterministic;
+
+  const Filter& filter;
+
+  bool testNull() const {
+    return filter.testNull();
+  }
+
+  bool testInt64(int64_t value) const {
+    return filter.testInt64(static_cast<uint32_t>(value));
+  }
+
+  xsimd::batch_bool<int32_t> testValues(xsimd::batch<int32_t> values) const {
+    auto testHalf = [&](xsimd::batch<uint64_t> half) {
+      return simd::toBitMask(
+          filter.testValues(xsimd::batch_cast<int64_t>(half)));
+    };
+    auto first = testHalf(simd::getHalf<uint64_t, 0>(values));
+    auto second = testHalf(simd::getHalf<uint64_t, 1>(values));
+    return simd::fromBitMask<int32_t>(
+        first | (second << xsimd::batch<int64_t>::size));
+  }
+
+  int getPrecedingPositionsToFail() const {
+    return filter.getPrecedingPositionsToFail();
+  }
+
+  int getSucceedingPositionsToFail() const {
+    return filter.getSucceedingPositionsToFail();
+  }
+};
+
+} // namespace facebook::velox::common
+
 namespace facebook::velox::parquet {
 
 class IntegerColumnReader : public dwio::common::SelectiveIntegerColumnReader {
@@ -37,6 +76,13 @@ class IntegerColumnReader : public dwio::common::SelectiveIntegerColumnReader {
             params,
             scanSpec,
             std::move(fileType)) {
+    const auto& logicalType =
+        static_cast<const ParquetTypeWithId&>(*fileType_).logicalType_;
+    if (logicalType &&
+        logicalType->getType() == thrift::LogicalType::Type::INTEGER &&
+        !*logicalType->INTEGER()->isSigned()) {
+      unsignedBitWidth_ = *logicalType->INTEGER()->bitWidth();
+    }
     if (!requestedType->isDecimal()) {
       formatData_->as<ParquetData>().setRequestedIntegerKind(
           requestedType->kind());
@@ -76,16 +122,13 @@ class IntegerColumnReader : public dwio::common::SelectiveIntegerColumnReader {
   }
 
   void getValues(const RowSet& rows, VectorPtr* result) override {
-    auto& fileType = static_cast<const ParquetTypeWithId&>(*fileType_);
-    const auto& logicalType = fileType.logicalType_;
-    if (logicalType &&
-        logicalType->getType() == thrift::LogicalType::Type::INTEGER &&
-        !*logicalType->INTEGER()->isSigned()) {
+    if (unsignedBitWidth_) {
       getUnsignedIntValues(rows, requestedType_, result);
     } else {
       getIntValues(rows, requestedType_, result);
       if (requestedType_->isDecimal() && !allNull_) {
-        rescaleDecimalValues(fileType, *result);
+        rescaleDecimalValues(
+            static_cast<const ParquetTypeWithId&>(*fileType_), *result);
       }
     }
   }
@@ -104,12 +147,31 @@ class IntegerColumnReader : public dwio::common::SelectiveIntegerColumnReader {
     readOffset_ += rows.back() + 1;
   }
 
-  template <typename ColumnVisitor>
-  void readWithVisitor(const RowSet& rows, ColumnVisitor visitor) {
+  template <typename Visitor>
+  void readWithVisitor(const RowSet& rows, Visitor visitor) {
+    if constexpr (
+        Visitor::kHasFilter &&
+        std::is_same_v<typename Visitor::DataType, int32_t>) {
+      if (unsignedBitWidth_ == 32 &&
+          requestedType_->kind() == TypeKind::BIGINT &&
+          !requestedType_->isDecimal()) {
+        common::ParquetUInt32Filter filter{visitor.filter()};
+        using UnsignedVisitor = dwio::common::ColumnVisitor<
+            int32_t,
+            common::ParquetUInt32Filter,
+            typename Visitor::Extract,
+            Visitor::dense>;
+        formatData_->as<ParquetData>().readWithVisitor(
+            UnsignedVisitor(filter, this, rows, visitor.extractValues()));
+        return;
+      }
+    }
     formatData_->as<ParquetData>().readWithVisitor(visitor);
   }
 
  private:
+  std::optional<int8_t> unsignedBitWidth_;
+
   // Rescales integer or decimal values to match the requested decimal type.
   // For INT->Decimal, fileScale is 0; for Decimal->Decimal, fileScale comes
   // from the file's decimal type.
