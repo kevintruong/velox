@@ -233,6 +233,17 @@ class QueryConfig {
       true,
       "Deduplicate non-deterministic expressions during compilation.")
 
+  /// Enable for Spark semantics. By default, nested nulls can make equality
+  /// indeterminate. A top-level null never matches a WHEN value in either mode.
+  VELOX_QUERY_CONFIG(
+      kSimpleCaseNestedNullsAsValues,
+      simpleCaseNestedNullsAsValues,
+      "simple_case_nested_nulls_as_values",
+      bool,
+      false,
+      "Compare nested nulls as values in simple CASE for Spark semantics. "
+      "Top-level nulls never match.")
+
   /// Whether to track CPU usage for stages of individual operators. True by
   /// default. Can be expensive when processing small batches, e.g. < 10K rows.
   VELOX_QUERY_CONFIG(
