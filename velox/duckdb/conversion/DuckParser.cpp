@@ -22,7 +22,6 @@
 #include <algorithm>
 
 #include <duckdb.hpp> // @manual
-#include <duckdb/common/constants.hpp> // @manual
 #include <duckdb/parser/expression/between_expression.hpp> // @manual
 #include <duckdb/parser/expression/case_expression.hpp> // @manual
 #include <duckdb/parser/expression/cast_expression.hpp> // @manual
@@ -121,7 +120,7 @@ std::string toFullFunctionName(
     const std::string& prefix) {
   // Special forms are registered without a prefix.
   static const std::unordered_set<std::string> specialForms{
-      "cast", "and", "coalesce", "if", "or", "switch", "try"};
+      "cast", "and", "case", "coalesce", "if", "or", "switch", "try"};
   if (specialForms.count(functionName)) {
     return functionName;
   }
@@ -713,16 +712,7 @@ core::ExprPtr parseCaseExpr(
   const auto& caseExpr = dynamic_cast<CaseExpression&>(expr);
   const auto& checks = caseExpr.case_checks;
 
-  const auto* firstComp =
-      dynamic_cast<const ComparisonExpression*>(checks.front().when_expr.get());
-  const bool firstIsEquality =
-      firstComp && firstComp->type == ExpressionType::COMPARE_EQUAL;
-
-  // DuckDB creates simple CASE equality without a source location. Use that
-  // marker to recognize a single-WHEN simple CASE before lowering to IF.
-  if (checks.size() == 1 &&
-      (!firstIsEquality ||
-       firstComp->query_location != ::duckdb::DConstants::INVALID_INDEX)) {
+  if (checks.size() == 1) {
     const auto& check = checks.front();
 
     std::vector<core::ExprPtr> params{
@@ -735,9 +725,10 @@ core::ExprPtr parseCaseExpr(
 
   // Detect simple CASE: DuckDB rewrites `CASE subject WHEN val THEN res` into
   // a searched CASE where each when_expr is `COMPARE_EQUAL(subject_copy, val)`.
-  // DuckDB's CaseExpression does not store the subject. We recover it by
-  // checking whether all WHEN expressions are equalities with a structurally
-  // identical left-hand side, then emit "case" instead of "switch". CaseExpr
+  // The original form is lost in the AST (DuckDB's CaseExpression has no field
+  // to distinguish the two). We reverse-engineer it by checking whether all
+  // when_exprs are equality comparisons with a structurally identical left-hand
+  // side (the subject), and if so emit "case" instead of "switch". CaseExpr
   // evaluates the subject exactly once and reuses the cached vector for each
   // WHEN comparison, avoiding re-evaluation of non-deterministic subjects
   // (e.g. rand()).
@@ -751,8 +742,12 @@ core::ExprPtr parseCaseExpr(
   // is unlikely in practice.
   {
     bool allEqWithSameSubject = true;
+    const ComparisonExpression* firstComp =
+        dynamic_cast<const ComparisonExpression*>(checks[0].when_expr.get());
     const std::string subjectStr =
-        firstIsEquality ? firstComp->left->ToString() : "";
+        (firstComp && firstComp->type == ExpressionType::COMPARE_EQUAL)
+        ? firstComp->left->ToString()
+        : "";
 
     if (!subjectStr.empty()) {
       for (size_t i = 1; i < checks.size(); i++) {
