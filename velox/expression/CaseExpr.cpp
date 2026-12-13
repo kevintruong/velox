@@ -144,29 +144,13 @@ ExprPtr createCaseExpr(
   std::shared_ptr<VectorFunction> eqFunction;
   VectorFunctionMetadata eqMetadata;
   const std::vector<TypePtr> eqInputTypes{comparisonType, comparisonType};
-  const auto& expectedReturnType = BOOLEAN();
-  if (auto vectorEq = getVectorFunctionWithExpectedReturnType(
-          equalityName,
-          eqInputTypes,
-          /*constantInputs=*/{},
-          config,
-          expectedReturnType)) {
+  if (auto vectorEq = getVectorFunctionWithMetadata(
+          equalityName, eqInputTypes, /*constantInputs=*/{}, config)) {
     eqFunction = std::move(vectorEq->first);
     eqMetadata = std::move(vectorEq->second);
   } else if (
       auto simpleEq =
           simpleFunctions().resolveFunction(equalityName, eqInputTypes)) {
-    VELOX_USER_CHECK(
-        expectedReturnType->equivalent(*simpleEq->type()),
-        "Expected return type {} for '{}', got {}.",
-        expectedReturnType->toString(),
-        equalityName,
-        simpleEq->type()->toString());
-    checkConstantArguments(
-        equalityName,
-        simpleEq->signature(),
-        eqInputTypes,
-        /*constantInputs=*/{});
     eqFunction = simpleEq->createFunction()->createVectorFunction(
         eqInputTypes, /*constantInputs=*/{}, config, /*memoryPool=*/nullptr);
     eqMetadata = simpleEq->metadata();
@@ -177,7 +161,7 @@ ExprPtr createCaseExpr(
         comparisonType->toString());
   }
   auto eqExpr = std::make_shared<Expr>(
-      expectedReturnType,
+      BOOLEAN(),
       std::move(eqChildren),
       std::move(eqFunction),
       std::move(eqMetadata),
@@ -466,11 +450,11 @@ std::string unusedVariableName(
   return name;
 }
 
-// Derives (X,X,R) -> R from a comparator signature (X,X) -> boolean for two
-// non-constant inputs, preserving its variables and constraints.
+// Returns (X,X,R) -> R for an 'eq' signature (X,X) -> boolean, keeping eq's
+// variables and constraints. Returns nullptr for any other signature.
 FunctionSignaturePtr caseSignature(const FunctionSignature& eq) {
   const auto& arguments = eq.argumentTypes();
-  if (arguments.size() != 2 || eq.variableArity() || eq.hasConstantArgument() ||
+  if (arguments.size() != 2 || eq.variableArity() ||
       arguments[0] != arguments[1] || eq.returnType().baseName() != "boolean") {
     return nullptr;
   }
