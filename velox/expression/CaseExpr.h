@@ -131,11 +131,8 @@ class CaseCallToSpecialForm : public FunctionCallToSpecialForm {
     return VectorFunctionMetadataBuilder().defaultNullBehavior(false).build();
   }
 
-  /// Returns signatures for a subject and one WHEN/THEN pair: (X,X,R) -> R for
-  /// each equality signature (X,X) -> boolean. A signature with a bare
-  /// type variable covers all others and is returned on its own.
-  /// It is partial: a signature can repeat only its last argument, not
-  /// WHEN/THEN pairs.
+  /// Returns (T,T,R) -> R for a comparable subject and one WHEN/THEN pair.
+  /// This is partial because signatures cannot repeat WHEN/THEN pairs.
   SpecialFormSignatures signatures() const override;
 
  private:

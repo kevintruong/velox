@@ -417,11 +417,14 @@ TEST_F(ComparisonsTest, equalto) {
       makeNullableFlatVector<bool>({std::nullopt}));
 }
 
-TEST_F(ComparisonsTest, caseSignatures) {
+TEST_F(ComparisonsTest, caseSignaturesWithoutEquality) {
+  const auto restoreSpark =
+      folly::makeGuard([] { sparksql::registerFunctions(); });
+  removeFunction("equalto");
+  ASSERT_TRUE(getFunctionSignatures("equalto").empty());
+
   const auto [signatures, complete] = getSpecialFormSignatureStrings("case");
-  EXPECT_EQ(
-      signatures,
-      (std::unordered_set<std::string>{"(__user_T1,__user_T1,R) -> R"}));
+  EXPECT_EQ(signatures, (std::unordered_set<std::string>{"(T,T,R) -> R"}));
   EXPECT_FALSE(complete);
 }
 
@@ -455,9 +458,7 @@ TEST_F(ComparisonsTest, prefixedCase) {
   removeFunction("equalto");
 
   const auto [signatures, complete] = getSpecialFormSignatureStrings("case");
-  EXPECT_EQ(
-      signatures,
-      (std::unordered_set<std::string>{"(__user_T1,__user_T1,R) -> R"}));
+  EXPECT_EQ(signatures, (std::unordered_set<std::string>{"(T,T,R) -> R"}));
   EXPECT_FALSE(complete);
 
   const auto input = makeRowVector({makeFlatVector<int64_t>({1, 2, 3})});

@@ -838,12 +838,8 @@ TEST_F(ComparisonsTest, eqNestedComplex) {
 }
 
 TEST_F(ComparisonsTest, caseSignatures) {
-  // 'case' compares values with 'eq', whose generic signature covers every
-  // type.
   const auto [signatures, complete] = getSpecialFormSignatureStrings("case");
-  EXPECT_EQ(
-      signatures,
-      (std::unordered_set<std::string>{"(__user_T1,__user_T1,R) -> R"}));
+  EXPECT_EQ(signatures, (std::unordered_set<std::string>{"(T,T,R) -> R"}));
   EXPECT_FALSE(complete);
 }
 
@@ -873,9 +869,7 @@ TEST_F(ComparisonsTest, prefixedCase) {
       evaluate("CASE c0 WHEN 1 THEN 10 WHEN 2 THEN 20 ELSE 30 END", input));
 
   const auto [signatures, complete] = getSpecialFormSignatureStrings("case");
-  EXPECT_EQ(
-      signatures,
-      (std::unordered_set<std::string>{"(__user_T1,__user_T1,R) -> R"}));
+  EXPECT_EQ(signatures, (std::unordered_set<std::string>{"(T,T,R) -> R"}));
   EXPECT_FALSE(complete);
 }
 
