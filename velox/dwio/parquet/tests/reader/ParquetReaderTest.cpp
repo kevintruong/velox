@@ -1478,6 +1478,82 @@ TEST_F(
   }
 }
 
+TEST_F(ParquetReaderTest, filterWidenedUint32WithoutStatistics) {
+  namespace pa = facebook::velox::parquet::arrow;
+  const auto schema = std::static_pointer_cast<pa::schema::GroupNode>(
+      pa::schema::GroupNode::make(
+          "schema",
+          pa::Repetition::kRequired,
+          {pa::schema::PrimitiveNode::make(
+              "key",
+              pa::Repetition::kRequired,
+              pa::Type::kInt32,
+              pa::ConvertedType::kUint32)}));
+  const auto projection = ROW({"key"}, {BIGINT()});
+  std::vector<int32_t> values;
+  for (int i = 0; i < 256; ++i) {
+    values.insert(values.end(), {0, 1, INT32_MAX, INT32_MIN, -1});
+  }
+
+  for (bool dictionary : {true, false}) {
+    SCOPED_TRACE(dictionary);
+    pa::WriterProperties::Builder properties;
+    // Exercise row filtering even when no projected value can match.
+    properties.disableStatistics();
+    if (!dictionary) {
+      properties.disableDictionary();
+    }
+    auto sink = pa::createOutputStream();
+    auto writer = pa::ParquetFileWriter::open(sink, schema, properties.build());
+    static_cast<pa::Int32Writer*>(writer->appendRowGroup()->nextColumn())
+        ->writeBatch(values.size(), nullptr, nullptr, values.data());
+    writer->close();
+    PARQUET_ASSIGN_OR_THROW(auto data, sink->Finish());
+
+    for (int64_t key : {4294967295LL, 2147483648LL, -1LL, 1LL}) {
+      SCOPED_TRACE(key);
+      auto bloom = std::make_shared<BigintValuesUsingBloomFilter>(1, false);
+      bloom->insert(key);
+      for (const FilterPtr& filter :
+           {FilterPtr(std::make_shared<BigintRange>(key, key, false)),
+            FilterPtr(bloom)}) {
+        SCOPED_TRACE(filter->kindName());
+        // Include any Bloom false positives in the projected domain.
+        std::vector<int64_t> expected;
+        for (uint32_t value : values) {
+          if (filter->testInt64(value)) {
+            expected.push_back(value);
+          }
+        }
+        auto readerOptions = makeDefaultReaderOptions();
+        readerOptions.setFileSchema(projection);
+        auto input = std::make_unique<BufferedInput>(
+            std::make_shared<InMemoryReadFile>(data->ToString()),
+            FileIoContext{.pool = &readerOptions.memoryPool()});
+        ParquetReader reader(std::move(input), readerOptions);
+        auto scanSpec = makeScanSpec(projection);
+        scanSpec->childByName("key")->setFilter(filter);
+        auto options = makeRowReaderOpts(projection);
+        options.setScanSpec(scanSpec);
+        auto rowReader = reader.createRowReader(options);
+        auto output = BaseVector::create(projection, 0, leafPool_.get());
+        std::vector<int64_t> actual;
+        while (rowReader->next(values.size(), output)) {
+          if (output->size() == 0) {
+            continue;
+          }
+          DecodedVector decoded(
+              *output->as<RowVector>()->childAt(0)->loadedVector());
+          for (vector_size_t i = 0; i < output->size(); ++i) {
+            actual.push_back(decoded.valueAt<int64_t>(i));
+          }
+        }
+        EXPECT_EQ(actual, expected);
+      }
+    }
+  }
+}
+
 TEST_F(ParquetReaderTest, parseDate) {
   // date.parquet holds a single column (date: DATE) and
   // 25 rows.
