@@ -428,16 +428,20 @@ TEST_F(ComparisonsTest, caseSignaturesWithoutEquality) {
   EXPECT_FALSE(complete);
 }
 
-TEST_F(ComparisonsTest, simpleCaseUsesSparkEquality) {
-  // Spark equality treats null array elements as values. Null arrays still
-  // fall through to ELSE.
-  auto input = makeRowVector(
-      {makeArrayVectorFromJson<int64_t>({"[null]", "[2]", "null"}),
-       makeArrayVectorFromJson<int64_t>({"[null]", "[3]", "null"}),
-       makeArrayVectorFromJson<int64_t>({"[0]", "[2]", "null"})});
-  auto result =
-      evaluate("case c0 when c1 then 1 when c2 then 2 else 0 end", input);
-  velox::test::assertEqualVectors(makeFlatVector<int64_t>({1, 2, 0}), result);
+TEST_F(ComparisonsTest, simpleCaseNestedNulls) {
+  // Registering Spark functions must not change other queries' semantics.
+  const auto input = makeRowVector(
+      {makeArrayVectorFromJson<int64_t>({"[null]", "[2]", "null", "[3]"}),
+       makeArrayVectorFromJson<int64_t>({"[null]", "[3]", "null", "null"}),
+       makeArrayVectorFromJson<int64_t>({"[0]", "[2]", "null", "[3]"})});
+  const auto sql = "case c0 when c1 then 1 when c2 then 2 else 0 end";
+  velox::test::assertEqualVectors(
+      makeFlatVector<int64_t>({0, 2, 0, 2}), evaluate(sql, input));
+
+  // Spark treats nested nulls as values. Top-level nulls still never match.
+  setQueryConfig(core::QueryConfig::kSimpleCaseNestedNullsAsValues, "true");
+  velox::test::assertEqualVectors(
+      makeFlatVector<int64_t>({1, 2, 0, 2}), evaluate(sql, input));
 }
 
 TEST_F(ComparisonsTest, prefixedCase) {
@@ -454,8 +458,9 @@ TEST_F(ComparisonsTest, prefixedCase) {
 
   options_.functionPrefix = prefix;
   sparksql::registerFunctions(prefix);
-  // Require CASE to use the prefixed equality function.
+  // Neither the default nor the prefixed equality function is required.
   removeFunction("equalto");
+  removeFunction(prefix + "equalto");
 
   const auto [signatures, complete] = getSpecialFormSignatureStrings("case");
   EXPECT_EQ(signatures, (std::unordered_set<std::string>{"(T,T,R) -> R"}));

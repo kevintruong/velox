@@ -13,10 +13,8 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-#include "velox/expression/CaseExpr.h"
 #include "velox/expression/ExprConstants.h"
 #include "velox/expression/RegisterSpecialForm.h"
-#include "velox/expression/SpecialFormRegistry.h"
 #include "velox/functions/Registerer.h"
 #include "velox/functions/lib/IsNull.h"
 #include "velox/functions/prestosql/Cardinality.h"
@@ -90,13 +88,9 @@ extern void registerElementAtFunction(
     bool enableCaching,
     std::string_view defaultOwner);
 
-void registerAllSpecialFormGeneralFunctions(
-    const std::string& prefix,
-    std::string_view defaultOwner) {
+// Special form functions don't have any prefix.
+void registerAllSpecialFormGeneralFunctions(std::string_view defaultOwner) {
   exec::registerFunctionCallToSpecialForms();
-  exec::registerFunctionCallToSpecialForm(
-      expression::kCase,
-      std::make_unique<exec::CaseCallToSpecialForm>(prefix + "eq"));
   VELOX_REGISTER_VECTOR_FUNCTION_WITH_OWNER(udf_in, "in", defaultOwner);
   registerFunction<
       GenericInPredicateFunction,
@@ -139,7 +133,7 @@ void registerGeneralFunctions(
 
   registerFailFunction({prefix + "fail"}, defaultOwner);
 
-  registerAllSpecialFormGeneralFunctions(prefix, defaultOwner);
+  registerAllSpecialFormGeneralFunctions(defaultOwner);
 }
 
 } // namespace facebook::velox::functions

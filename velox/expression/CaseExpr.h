@@ -15,6 +15,7 @@
  */
 #pragma once
 
+#include "velox/common/base/CompareFlags.h"
 #include "velox/expression/CaseExprBase.h"
 #include "velox/expression/FunctionCallToSpecialForm.h"
 #include "velox/expression/VectorFunction.h"
@@ -35,44 +36,24 @@ namespace facebook::velox::exec {
 ///   inputs_[2*i + 2]   = THEN result for case i
 ///   inputs_.back()     = ELSE result (present only when hasElseClause_)
 ///
-/// Unlike SwitchExpr, which duplicates the subject into each eq() condition
-/// (causing non-deterministic subjects like rand() to be re-evaluated per WHEN
-/// branch), CaseExpr evaluates the subject once and applies a pre-built
-/// equality Expr to the cached subject vector and each WHEN value vector.
-/// Routing the comparison through the Expr layer (rather than calling the
-/// VectorFunction directly) preserves dictionary peeling, the registered eq
-/// variant's semantic differences (e.g. Spark vs Presto null-handling), and
-/// per-row error reporting via TRY.
+/// Compare each WHEN vector with the cached subject using vector equality.
+/// The query determines how to compare nested nulls. Top-level nulls never
+/// match, including when both sides are null.
 class CaseExpr : public CaseExprBase {
  public:
-  /// @param eqExpr Pre-built equality Expr whose children are FieldReferences
-  /// over a synthetic two-column row (subject, when). Invoked at evaluation
-  /// time against a RowVector populated with the cached subject and each
-  /// per-iteration WHEN vector. Must not be null.
-  /// @param eqInputType Two-column row type matching eqExpr's FieldReferences.
   CaseExpr(
       TypePtr type,
       const std::vector<ExprPtr>& inputs,
-      ExprPtr eqExpr,
-      RowTypePtr eqInputType,
+      CompareFlags::NullHandlingMode nullHandlingMode,
       bool inputsSupportFlatNoNullsFastPath);
 
-  /// Builds the comparison over a synthetic row of two comparisonType fields.
-  /// equalityName is the registered name of the dialect's equality function.
-  /// Mirrors NullIfExpr::create, which builds a CastExpr and stores it on
-  /// the special form for use during evalSpecialForm.
+  /// Coerces the subject and WHEN values to comparisonType.
   static ExprPtr create(
       TypePtr type,
       std::vector<ExprPtr> inputs,
       const TypePtr& comparisonType,
       bool trackCpuUsage,
-      const core::QueryConfig& config,
-      const std::string& equalityName = "eq");
-
-  void clearCache() override {
-    CaseExprBase::clearCache();
-    eqRow_.reset();
-  }
+      const core::QueryConfig& config);
 
   /// Generates standard SQL CASE syntax so that the round-trip in testToSql
   /// produces an identical expression tree.  The base Expr::toSql() would emit
@@ -88,24 +69,11 @@ class CaseExpr : public CaseExprBase {
       EvalCtx& context,
       VectorPtr& result) override;
 
-  // Pre-built equality Expr used to compare the cached subject vector against
-  // each WHEN value vector. Holds two FieldReferences over eqInputType_.
-  const ExprPtr eqExpr_;
-
-  // Synthetic row type backing eqExpr_'s FieldReferences. Two columns of
-  // comparisonType, named "c0" (subject) and "c1" (when).
-  const RowTypePtr eqInputType_;
-
-  // Row of type eqInputType_ that holds the subject and a WHEN value while
-  // eqExpr_ compares them. Reused across calls.
-  RowVectorPtr eqRow_;
+  const CompareFlags::NullHandlingMode nullHandlingMode_;
 };
 
 class CaseCallToSpecialForm : public FunctionCallToSpecialForm {
  public:
-  explicit CaseCallToSpecialForm(std::string equalityName = "eq")
-      : equalityName_(std::move(equalityName)) {}
-
   /// Returns the type of the first THEN clause. Throws if:
   ///   - fewer than 3 arguments are provided, or
   ///   - THEN (and optional ELSE) clause types are inconsistent.
@@ -113,8 +81,7 @@ class CaseCallToSpecialForm : public FunctionCallToSpecialForm {
 
   /// Like resolveType but also fills in type coercions for the subject and WHEN
   /// values when their types differ.  The subject and all WHEN values are
-  /// coerced to their least-common super-type so that the equality function
-  /// can be looked up with a single uniform type.  THEN/ELSE coercions follow
+  /// coerced to their least-common super-type. THEN/ELSE coercions follow
   /// the same widening logic as SwitchCallToSpecialForm.
   TypePtr resolveTypeWithCoercions(
       const std::vector<TypePtr>& argTypes,
@@ -134,9 +101,6 @@ class CaseCallToSpecialForm : public FunctionCallToSpecialForm {
   /// Returns (T,T,R) -> R for a comparable subject and one WHEN/THEN pair.
   /// This is partial because signatures cannot repeat WHEN/THEN pairs.
   SpecialFormSignatures signatures() const override;
-
- private:
-  const std::string equalityName_;
 };
 
 } // namespace facebook::velox::exec

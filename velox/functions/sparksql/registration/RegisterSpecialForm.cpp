@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 #include "velox/expression/RegisterSpecialForm.h"
-#include "velox/expression/CaseExpr.h"
 #include "velox/expression/ExprConstants.h"
 #include "velox/expression/RowConstructor.h"
 #include "velox/expression/SpecialFormRegistry.h"
@@ -34,9 +33,6 @@ void registerSparkSpecialFormFunctions() {
 namespace sparksql {
 void registerSpecialFormGeneralFunctions(const std::string& prefix) {
   exec::registerFunctionCallToSpecialForms();
-  exec::registerFunctionCallToSpecialForm(
-      expression::kCase,
-      std::make_unique<exec::CaseCallToSpecialForm>(prefix + "equalto"));
   exec::registerFunctionCallToSpecialForm(
       MakeDecimalCallToSpecialForm::kMakeDecimal,
       std::make_unique<MakeDecimalCallToSpecialForm>());

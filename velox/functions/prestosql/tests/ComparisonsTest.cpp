@@ -843,6 +843,31 @@ TEST_F(ComparisonsTest, caseSignatures) {
   EXPECT_FALSE(complete);
 }
 
+TEST_F(ComparisonsTest, simpleCaseNestedNulls) {
+  // A query can request Spark semantics even after Presto registration.
+  const auto input = makeRowVector(
+      {makeArrayVectorFromJson<int64_t>({"[null]", "null", "[1]"}),
+       makeArrayVectorFromJson<int64_t>({"[null]", "null", "[1]"})});
+  const auto sql = "case c0 when c1 then 1 when c0 then 2 else 0 end";
+  test::assertEqualVectors(
+      makeFlatVector<int64_t>({0, 0, 1}), evaluate(sql, input));
+  setQueryConfig(core::QueryConfig::kSimpleCaseNestedNullsAsValues, "true");
+  test::assertEqualVectors(
+      makeFlatVector<int64_t>({1, 0, 1}), evaluate(sql, input));
+}
+
+TEST_F(ComparisonsTest, simpleCaseWhenError) {
+  // An error in the second WHEN must affect only rows reaching that clause.
+  const auto input = makeRowVector(
+      {makeFlatVector<int64_t>({1, 2, 3, 4}),
+       makeFlatVector<std::string>({"bad", "bad", "3", "5"})});
+  test::assertEqualVectors(
+      makeNullableFlatVector<int64_t>({1, std::nullopt, 2, 0}),
+      evaluate(
+          "try(case c0 when 1 then 1 when cast(c1 as bigint) then 2 else 0 end)",
+          input));
+}
+
 TEST_F(ComparisonsTest, prefixedCase) {
   const std::string prefix = "case_test_presto.default.";
   ASSERT_TRUE(getFunctionSignatures(prefix + "eq").empty());
@@ -859,8 +884,9 @@ TEST_F(ComparisonsTest, prefixedCase) {
   options_.functionPrefix = prefix;
   functions::prestosql::registerComparisonFunctions(prefix);
   functions::prestosql::registerGeneralFunctions(prefix);
-  // Require CASE to use the prefixed equality function.
+  // Neither the default nor the prefixed equality function is required.
   removeFunction("eq");
+  removeFunction(prefix + "eq");
 
   const auto input =
       makeRowVector({makeNullableFlatVector<int64_t>({1, 2, 3, std::nullopt})});

@@ -1765,7 +1765,7 @@ TEST_P(ParameterizedExprTest, switchExpr) {
 // Simple CASE expressions with an explicit subject are now routed through
 // CaseExpr (emitted as "case" by parseCaseExpr).  CaseExpr evaluates
 // the subject exactly once per row and reuses the cached vector for each WHEN
-// comparison via the pre-resolved 'eq' VectorFunction.
+// comparison via BaseVector::equalValueAt.
 
 TEST_P(ParameterizedExprTest, caseExprBasic) {
   // Verify correct value matching and null propagation for a simple CASE with

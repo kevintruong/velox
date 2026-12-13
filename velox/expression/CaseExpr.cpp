@@ -14,13 +14,11 @@
  * limitations under the License.
  */
 #include "velox/expression/CaseExpr.h"
+#include "velox/core/QueryConfig.h"
 #include "velox/expression/CastExpr.h"
 #include "velox/expression/ExprConstants.h"
-#include "velox/expression/FieldReference.h"
-#include "velox/expression/SimpleFunctionRegistry.h"
-#include "velox/expression/VectorFunction.h"
 #include "velox/type/TypeCoercer.h"
-#include "velox/vector/ComplexVector.h"
+#include "velox/vector/FlatVector.h"
 
 namespace facebook::velox::exec {
 
@@ -46,8 +44,7 @@ size_t numCasesFromInputs(const std::vector<ExprPtr>& inputs) {
 CaseExpr::CaseExpr(
     TypePtr type,
     const std::vector<ExprPtr>& inputs,
-    ExprPtr eqExpr,
-    RowTypePtr eqInputType,
+    CompareFlags::NullHandlingMode nullHandlingMode,
     bool inputsSupportFlatNoNullsFastPath)
     : CaseExprBase(
           SpecialFormKind::kCase,
@@ -56,16 +53,17 @@ CaseExpr::CaseExpr(
           expression::kCase,
           /*hasSubject=*/true,
           inputsSupportFlatNoNullsFastPath),
-      eqExpr_{std::move(eqExpr)},
-      eqInputType_{std::move(eqInputType)} {
-  VELOX_CHECK_NOT_NULL(eqExpr_, "CaseExpr requires a non-null eq Expr");
-  VELOX_CHECK_NOT_NULL(eqInputType_);
+      nullHandlingMode_{nullHandlingMode} {
   VELOX_CHECK_GE(
       inputs_.size(),
       3,
       "CaseExpr requires at least 3 inputs: subject, when_value, then_result");
 
   const auto& subjectType = inputs_[0]->type();
+  VELOX_USER_CHECK(
+      subjectType->isComparable(),
+      "case: subject type '{}' is not comparable.",
+      subjectType->toString());
   for (size_t i = 0; i < numCases_; i++) {
     VELOX_CHECK(
         *inputs_[2 * i + 1]->type() == *subjectType,
@@ -82,8 +80,7 @@ ExprPtr CaseExpr::create(
     std::vector<ExprPtr> inputs,
     const TypePtr& comparisonType,
     bool /* trackCpuUsage */,
-    const core::QueryConfig& config,
-    const std::string& equalityName) {
+    const core::QueryConfig& config) {
   VELOX_CHECK_GE(
       inputs.size(),
       3,
@@ -91,8 +88,7 @@ ExprPtr CaseExpr::create(
 
   const size_t numCases = numCasesFromInputs(inputs);
 
-  // Cast the subject and each WHEN value to the comparison super-type so the
-  // equality Expr can be applied with a single uniform type.
+  // Cast the subject and each WHEN value to the same comparison type.
   CastCallToSpecialForm castForm;
   if (*inputs[0]->type() != *comparisonType) {
     inputs[0] = castForm.constructSpecialForm(
@@ -105,61 +101,16 @@ ExprPtr CaseExpr::create(
     }
   }
 
-  // Build a reusable equality Expr over a two-column synthetic row. At
-  // evaluation time evalCondition wraps the cached subject and each WHEN vector
-  // into a RowVector matching this type, then calls eqExpr_->eval. The pattern
-  // mirrors how LambdaExpr's body Expr is evaluated against a synthetic row
-  // of (lambda args + captures): only public Expr APIs are needed and we
-  // still get peeling, the registered eq variant's null semantics, and
-  // per-row error reporting.
-  auto eqInputType = ROW({"c0", "c1"}, {comparisonType, comparisonType});
-
-  std::vector<ExprPtr> eqChildren;
-  eqChildren.reserve(2);
-  eqChildren.push_back(
-      std::make_shared<FieldReference>(
-          comparisonType, std::vector<ExprPtr>{}, "c0"));
-  eqChildren.push_back(
-      std::make_shared<FieldReference>(
-          comparisonType, std::vector<ExprPtr>{}, "c1"));
-
-  // As in compileCall, prefer vector functions over simple functions.
-  std::shared_ptr<VectorFunction> eqFunction;
-  VectorFunctionMetadata eqMetadata;
-  const std::vector<TypePtr> eqInputTypes{comparisonType, comparisonType};
-  if (auto vectorEq = getVectorFunctionWithMetadata(
-          equalityName, eqInputTypes, /*constantInputs=*/{}, config)) {
-    eqFunction = std::move(vectorEq->first);
-    eqMetadata = std::move(vectorEq->second);
-  } else if (
-      auto simpleEq =
-          simpleFunctions().resolveFunction(equalityName, eqInputTypes)) {
-    eqFunction = simpleEq->createFunction()->createVectorFunction(
-        eqInputTypes, /*constantInputs=*/{}, config, /*memoryPool=*/nullptr);
-    eqMetadata = simpleEq->metadata();
-  } else {
-    VELOX_USER_FAIL(
-        "case: no '{}' function registered for type '{}'.",
-        equalityName,
-        comparisonType->toString());
-  }
-  auto eqExpr = std::make_shared<Expr>(
-      BOOLEAN(),
-      std::move(eqChildren),
-      std::move(eqFunction),
-      std::move(eqMetadata),
-      equalityName,
-      /*trackCpuUsage=*/false);
-  eqExpr->computeMetadata();
-
+  const auto nullHandlingMode = config.simpleCaseNestedNullsAsValues()
+      ? CompareFlags::NullHandlingMode::kNullAsValue
+      : CompareFlags::NullHandlingMode::kNullAsIndeterminate;
   const bool inputsSupportFlatNoNullsFastPath =
       Expr::allSupportFlatNoNullsFastPath(inputs);
 
   return std::make_shared<CaseExpr>(
       std::move(type),
       std::move(inputs),
-      std::move(eqExpr),
-      std::move(eqInputType),
+      nullHandlingMode,
       inputsSupportFlatNoNullsFastPath);
 }
 
@@ -183,34 +134,16 @@ void CaseExpr::evalCondition(
     }
   }
 
-  if (eqRow_ == nullptr) {
-    eqRow_ = std::make_shared<RowVector>(
-        context.pool(),
-        eqInputType_,
-        /*nulls=*/nullptr,
-        0,
-        std::vector<VectorPtr>(2));
-  }
-  eqRow_->children()[0] = subject;
-  eqRow_->children()[1] = std::move(whenVector);
-  eqRow_->unsafeResize(eqRows->end());
-
-  // A fresh EvalCtx per call keeps internal state (peeled fields, encodings,
-  // errors) from leaking between clauses.
-  EvalCtx eqCtx{context.execCtx(), context.exprSet(), eqRow_.get()};
-  *eqCtx.mutableThrowOnError() = context.throwOnError();
-
-  eqExpr_->clearCache();
-  eqExpr_->eval(*eqRows, eqCtx, result);
-
-  // Don't keep the subject and the WHEN value alive after this call.
-  eqRow_->children()[0].reset();
-  eqRow_->children()[1].reset();
-
-  // Report eq errors as errors of the condition.
-  if (eqCtx.errors()) {
-    eqCtx.moveAppendErrors(*context.errorsPtr());
-  }
+  context.ensureWritable(*eqRows, BOOLEAN(), result);
+  auto* matches = result->asFlatVector<bool>();
+  context.applyToSelectedNoThrow(*eqRows, [&](vector_size_t row) {
+    // Top-level nulls never match. Only nested nulls follow the query mode.
+    // An indeterminate comparison falls through to the next WHEN.
+    const bool match = !subject->isNullAt(row) && !whenVector->isNullAt(row) &&
+        subject->equalValueAt(whenVector.get(), row, row, nullHandlingMode_)
+            .value_or(false);
+    matches->set(row, match);
+  });
 }
 
 std::string CaseExpr::toSql(std::vector<VectorPtr>* complexConstants) const {
@@ -364,11 +297,9 @@ ExprPtr CaseCallToSpecialForm::constructSpecialForm(
 
   const size_t numCases = numCasesFromInputs(compiledChildren);
 
-  // Align the subject and WHEN value types by inserting CastExprs where
-  // needed so the 'eq' VectorFunction can be looked up with a single
-  // uniform type.
+  // Align the subject and WHEN value types for vector comparison.
   //
-  // Although resolveTypeWithCorsions already computes these coercions, the
+  // Although resolveTypeWithCoercions already computes these coercions, the
   // Velox type resolver (parse::TypeResolver) never calls it. It only calls
   // resolveType, which validates THEN/ELSE types but not subject/WHEN types.
   // The resolver handles mismatches via brute-force implicit casts that
@@ -399,8 +330,7 @@ ExprPtr CaseCallToSpecialForm::constructSpecialForm(
       std::move(compiledChildren),
       comparisonType,
       /*trackCpuUsage=*/false,
-      config,
-      equalityName_);
+      config);
 }
 
 SpecialFormSignatures CaseCallToSpecialForm::signatures() const {
