@@ -145,7 +145,7 @@ void FileSplitReader::prepareSplit(
   }
   auto rowType = getAdaptedRowType();
 
-  if (checkIfSplitIsEmpty(runtimeStats, rowType.get())) {
+  if (checkIfSplitIsEmpty(runtimeStats)) {
     VELOX_CHECK(emptySplit_);
     return;
   }
@@ -402,8 +402,7 @@ bool FileSplitReader::testPartitionAndConstantFilters(
 }
 
 bool FileSplitReader::filterOnStats(
-    dwio::common::RuntimeStats& runtimeStats,
-    const RowType* requestedType) const {
+    dwio::common::RuntimeStats& runtimeStats) const {
   if (testPartitionAndConstantFilters(
           *scanSpec_,
           *baseReader_->rowType(),
@@ -411,7 +410,7 @@ bool FileSplitReader::filterOnStats(
           *partitionKeys_,
           fileConfig_->readTimestampPartitionValueAsLocalTime(
               connectorQueryCtx_->sessionProperties())) &&
-      common::testFilters(*scanSpec_, *baseReader_, requestedType)) {
+      common::testFilters(*scanSpec_, *baseReader_)) {
     ++runtimeStats.processedSplits;
     return true;
   }
@@ -423,15 +422,14 @@ bool FileSplitReader::filterOnStats(
 }
 
 bool FileSplitReader::checkIfSplitIsEmpty(
-    dwio::common::RuntimeStats& runtimeStats,
-    const RowType* requestedType) {
+    dwio::common::RuntimeStats& runtimeStats) {
   // emptySplit_ may already be set if the data file is not found. In this case
   // we don't need to test further.
   if (emptySplit_) {
     return true;
   }
   if (!baseReader_ || baseReader_->numberOfRows() == 0 ||
-      !filterOnStats(runtimeStats, requestedType)) {
+      !filterOnStats(runtimeStats)) {
     emptySplit_ = true;
   }
   return emptySplit_;

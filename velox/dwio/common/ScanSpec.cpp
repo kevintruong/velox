@@ -450,10 +450,7 @@ bool testFilter(
   return true;
 }
 
-bool testFilters(
-    const ScanSpec& scanSpec,
-    const dwio::common::Reader& reader,
-    const RowType* requestedType) {
+bool testFilters(const ScanSpec& scanSpec, const dwio::common::Reader& reader) {
   const auto numRows = reader.numberOfRows();
   const auto& fileType = reader.typeWithId();
   const auto& rowType = reader.rowType();
@@ -462,17 +459,8 @@ bool testFilters(
         !rowType->containsChild(child->fieldName())) {
       continue;
     }
-    const auto requestedIndex = requestedType
-        ? requestedType->getChildIdxIfExists(child->fieldName())
-        : std::nullopt;
-    if (requestedType && !requestedIndex) {
-      continue;
-    }
     const auto& column = fileType->childByName(child->fieldName());
-    const auto stats = requestedIndex
-        ? reader.columnStatisticsForPruning(
-              column->id(), *requestedType->childAt(*requestedIndex))
-        : reader.columnStatistics(column->id());
+    const auto stats = reader.columnStatistics(column->id());
     if (stats != nullptr &&
         !testFilter(
             child->filter(), stats.get(), numRows.value(), column->type())) {
