@@ -1173,10 +1173,12 @@ TEST_F(ParquetReaderTest, parseUnsignedInt1) {
   // uint.parquet holds unsigned integer columns (uint8: TINYINT, uint16:
   // SMALLINT, uint32: INTEGER, uint64: BIGINT) and 3 rows. Data is in plain
   // uncompressed format:
-  //   uint8: [255, 3, 3]
+  //   uint8: [255, 2, 3]
   //   uint16: [65535, 2000, 3000]
   //   uint32: [4294967295, 2000000000, 3000000000]
   //   uint64: [18446744073709551615, 2000000000000000000, 3000000000000000000]
+  // Same-width reads preserve the bits in signed Velox vectors. Widening
+  // must zero-extend the unsigned input before materializing the result.
   auto rowType =
       ROW({"uint8", "uint16", "uint32", "uint64"},
           {TINYINT(), SMALLINT(), INTEGER(), BIGINT()});
@@ -1194,13 +1196,11 @@ TEST_F(ParquetReaderTest, parseUnsignedInt1) {
   EXPECT_EQ(col3->type()->kind(), TypeKind::BIGINT);
 
   auto expected = makeRowVector(
-      {makeFlatVector<uint8_t>({255, 2, 3}),
-       makeFlatVector<uint16_t>({65535, 2000, 3000}),
-       makeFlatVector<uint32_t>({4294967295, 2000000000, 3000000000}),
-       makeFlatVector<uint64_t>(
-           {18446744073709551615ULL,
-            2000000000000000000ULL,
-            3000000000000000000ULL})});
+      {makeFlatVector<int8_t>({-1, 2, 3}),
+       makeFlatVector<int16_t>({-1, 2000, 3000}),
+       makeFlatVector<int32_t>({-1, 2000000000, -1294967296}),
+       makeFlatVector<int64_t>(
+           {-1, 2000000000000000000LL, 3000000000000000000LL})});
   assertReadWithReaderAndExpected(
       rowType, *readerBundle.rowReader, expected, *pool_);
 }
@@ -1210,13 +1210,11 @@ TEST_F(ParquetReaderTest, parseUnsignedInt2) {
       ROW({"uint8", "uint16", "uint32", "uint64"},
           {SMALLINT(), SMALLINT(), INTEGER(), BIGINT()});
   auto expected = makeRowVector(
-      {makeFlatVector<uint16_t>({255, 2, 3}),
-       makeFlatVector<uint16_t>({65535, 2000, 3000}),
-       makeFlatVector<uint32_t>({4294967295, 2000000000, 3000000000}),
-       makeFlatVector<uint64_t>(
-           {18446744073709551615ULL,
-            2000000000000000000ULL,
-            3000000000000000000ULL})});
+      {makeFlatVector<int16_t>({255, 2, 3}),
+       makeFlatVector<int16_t>({-1, 2000, 3000}),
+       makeFlatVector<int32_t>({-1, 2000000000, -1294967296}),
+       makeFlatVector<int64_t>(
+           {-1, 2000000000000000000LL, 3000000000000000000LL})});
   assertReadWithExpected("uint.parquet", rowType, expected);
 }
 
@@ -1225,13 +1223,11 @@ TEST_F(ParquetReaderTest, parseUnsignedInt3) {
       ROW({"uint8", "uint16", "uint32", "uint64"},
           {SMALLINT(), INTEGER(), INTEGER(), BIGINT()});
   auto expected = makeRowVector(
-      {makeFlatVector<uint16_t>({255, 2, 3}),
-       makeFlatVector<uint32_t>({65535, 2000, 3000}),
-       makeFlatVector<uint32_t>({4294967295, 2000000000, 3000000000}),
-       makeFlatVector<uint64_t>(
-           {18446744073709551615ULL,
-            2000000000000000000ULL,
-            3000000000000000000ULL})});
+      {makeFlatVector<int16_t>({255, 2, 3}),
+       makeFlatVector<int32_t>({65535, 2000, 3000}),
+       makeFlatVector<int32_t>({-1, 2000000000, -1294967296}),
+       makeFlatVector<int64_t>(
+           {-1, 2000000000000000000LL, 3000000000000000000LL})});
   assertReadWithExpected("uint.parquet", rowType, expected);
 }
 
@@ -1240,10 +1236,10 @@ TEST_F(ParquetReaderTest, parseUnsignedInt4) {
       ROW({"uint8", "uint16", "uint32", "uint64"},
           {SMALLINT(), INTEGER(), INTEGER(), DECIMAL(20, 0)});
   auto expected = makeRowVector(
-      {makeFlatVector<uint16_t>({255, 2, 3}),
-       makeFlatVector<uint32_t>({65535, 2000, 3000}),
-       makeFlatVector<uint32_t>({4294967295, 2000000000, 3000000000}),
-       makeFlatVector<uint128_t>(
+      {makeFlatVector<int16_t>({255, 2, 3}),
+       makeFlatVector<int32_t>({65535, 2000, 3000}),
+       makeFlatVector<int32_t>({-1, 2000000000, -1294967296}),
+       makeFlatVector<int128_t>(
            {18446744073709551615ULL,
             2000000000000000000ULL,
             3000000000000000000ULL})});
@@ -1255,10 +1251,10 @@ TEST_F(ParquetReaderTest, parseUnsignedInt5) {
       ROW({"uint8", "uint16", "uint32", "uint64"},
           {SMALLINT(), INTEGER(), BIGINT(), DECIMAL(20, 0)});
   auto expected = makeRowVector(
-      {makeFlatVector<uint16_t>({255, 2, 3}),
-       makeFlatVector<uint32_t>({65535, 2000, 3000}),
-       makeFlatVector<uint64_t>({4294967295, 2000000000, 3000000000}),
-       makeFlatVector<uint128_t>(
+      {makeFlatVector<int16_t>({255, 2, 3}),
+       makeFlatVector<int32_t>({65535, 2000, 3000}),
+       makeFlatVector<int64_t>({4294967295, 2000000000, 3000000000}),
+       makeFlatVector<int128_t>(
            {18446744073709551615ULL,
             2000000000000000000ULL,
             3000000000000000000ULL})});
