@@ -22,16 +22,13 @@
 #include "velox/common/testutil/OptionalEmpty.h"
 #include "velox/expression/VectorReaders.h"
 #include "velox/functions/Udf.h"
+#include "velox/functions/lib/GenericViewEquals.h"
 #include "velox/functions/prestosql/tests/utils/FunctionBaseTest.h"
 #include "velox/type/Type.h"
 
 namespace facebook::velox {
 namespace {
-bool equalAsValues(const exec::GenericView& lhs, const exec::GenericView& rhs) {
-  constexpr auto flags =
-      CompareFlags::equality(CompareFlags::NullHandlingMode::kNullAsValue);
-  return lhs.compare(rhs, flags).value() == 0;
-}
+constexpr functions::lib::GenericViewEqualsNullAsValue equalAsValues{};
 
 DecodedVector* decode(DecodedVector& decoder, const BaseVector& vector) {
   SelectivityVector rows(vector.size());
@@ -815,7 +812,11 @@ template <typename T>
 struct ArrayHasDuplicateFunc {
   VELOX_DEFINE_FUNCTION_TYPES(T);
   bool call(bool& out, const arg_type<Array<Any>>& input) {
-    std::unordered_set<arg_type<Any>> set;
+    std::unordered_set<
+        arg_type<Any>,
+        std::hash<arg_type<Any>>,
+        functions::lib::GenericViewEqualsNullAsValue>
+        set;
     for (auto item : input) {
       if (!item.has_value()) {
         // Return null if null is encountered.

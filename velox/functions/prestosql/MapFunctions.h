@@ -15,8 +15,13 @@
  */
 #pragma once
 
+#include <algorithm>
+
+#include <algorithm>
+
 #include "velox/expression/ComplexViewTypes.h"
 #include "velox/functions/Udf.h"
+#include "velox/functions/lib/GenericViewEquals.h"
 
 namespace facebook::velox::functions {
 
@@ -28,7 +33,9 @@ struct MapKeyExists {
       bool& out,
       const arg_type<Map<Generic<T1>, Generic<T2>>>& inputMap,
       const arg_type<Generic<T1>>& key) {
-    out = (inputMap.find(key) != inputMap.end());
+    out = std::any_of(inputMap.begin(), inputMap.end(), [&](const auto& entry) {
+      return lib::GenericViewEqualsNullAsValue{}(entry.first, key);
+    });
   }
 };
 
