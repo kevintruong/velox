@@ -18,7 +18,6 @@
 #include <folly/container/F14Map.h>
 #include "velox/expression/ComplexViewTypes.h"
 #include "velox/functions/Udf.h"
-#include "velox/functions/lib/GenericViewEquals.h"
 
 namespace facebook::velox::functions {
 
@@ -66,9 +65,7 @@ struct MultimapFromEntriesFunction {
  private:
   folly::F14FastMap<
       exec::GenericView,
-      std::vector<std::optional<exec::GenericView>>,
-      std::hash<exec::GenericView>,
-      lib::GenericViewEqualsNullAsValue>
+      std::vector<std::optional<exec::GenericView>>>
       keyValuesMap_;
 
   // List of unique keys in the same order as they appear in inputArray.

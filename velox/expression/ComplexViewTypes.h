@@ -31,6 +31,41 @@
 
 namespace facebook::velox::exec {
 
+/// Base class for views that need comparison. Default comparison is forbidden
+/// and this class requires specialization. For now, defaulting the
+/// == flag to be kNullAsValue and other comparison flag to be
+/// kNullAsIndeterminate. Can adjust in the future to be more configurable.
+template <typename T>
+struct ViewWithComparison {
+  friend bool operator==(const T& lhs, const T& rhs) {
+    static constexpr auto kEqualValueAtFlags =
+        CompareFlags::equality(CompareFlags::NullHandlingMode::kNullAsValue);
+    return compareOrThrow(lhs, rhs, kEqualValueAtFlags) == 0;
+  }
+
+  friend std::strong_ordering operator<=>(const T& lhs, const T& rhs) {
+    const auto cmp = compareOrThrow(lhs, rhs);
+    return cmp < 0 ? std::strong_ordering::less
+        : cmp > 0  ? std::strong_ordering::greater
+                   : std::strong_ordering::equal;
+  }
+
+ private:
+  static int32_t compareOrThrow(
+      const T& lhs,
+      const T& rhs,
+      CompareFlags flags = CompareFlags{
+          .nullHandlingMode =
+              CompareFlags::NullHandlingMode::kNullAsIndeterminate}) {
+    auto result = lhs.compare(rhs, flags);
+    // Will throw if it encounters null elements before result is determined.
+    VELOX_DCHECK(
+        result.has_value(),
+        "Compare should have thrown when null is encountered in child.");
+    return result.value();
+  }
+};
+
 template <typename T>
 struct VectorReader;
 
@@ -860,7 +895,8 @@ class DynamicRowView {
 };
 
 template <bool returnsOptionalValues, typename... T>
-class RowView {
+class RowView
+    : public ViewWithComparison<RowView<returnsOptionalValues, T...>> {
   using reader_t = std::tuple<std::unique_ptr<VectorReader<T>>...>;
   using types = std::tuple<T...>;
 
@@ -913,31 +949,24 @@ class RowView {
   template <std::size_t Is = 0>
   std::optional<int32_t> compareImpl(
       const RowView& other,
-      const CompareFlags flags,
-      bool hasIndeterminate = false) const {
+      const CompareFlags flags) const {
     if constexpr (Is < sizeof...(T)) {
-      const auto& left = *std::get<Is>(*childReaders_);
-      const auto& right = *std::get<Is>(*other.childReaders_);
-      // A dictionary can add nulls that are absent from the base vector.
-      const bool leftNull = !left.isSet(offset_);
-      const bool rightNull = !right.isSet(other.offset_);
-      const auto result = leftNull || rightNull
-          ? BaseVector::compareNulls(leftNull, rightNull, flags)
-          : left.baseVector()->compare(
-                right.baseVector(),
-                left.index(offset_),
-                right.index(other.offset_),
-                flags);
-      if (result.has_value() && result.value() != 0) {
+      auto result =
+          std::get<Is>(*childReaders_)
+              ->baseVector()
+              ->compare(
+                  std::get<Is>(*other.childReaders_)->baseVector(),
+                  std::get<Is>(*childReaders_)->index(offset_),
+                  std::get<Is>(*other.childReaders_)->index(other.offset_),
+                  flags);
+      if (!result.has_value()) {
+        return std::nullopt;
+      }
+      if (result.value() != 0) {
         return result;
       }
 
-      // A later field can still prove the rows unequal.
-      return compareImpl<Is + 1>(
-          other, flags, hasIndeterminate || !result.has_value());
-    }
-    if (hasIndeterminate) {
-      return kIndeterminate;
+      return compareImpl<Is + 1>(other, flags);
     }
     return 0;
   }
@@ -1038,7 +1067,7 @@ struct AllGenericExceptTop<Row<T...>> {
   }
 };
 
-class GenericView {
+class GenericView : public ViewWithComparison<GenericView> {
  public:
   GenericView(
       const DecodedVector& decoded,

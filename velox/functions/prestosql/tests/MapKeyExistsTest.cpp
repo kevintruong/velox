@@ -39,7 +39,7 @@ TEST_F(MapKeyExistsTest, general) {
   })});
 
   result = evaluate("map_key_exists(c0, 'bc')", data);
-  expected = makeFlatVector<bool>({true});
+  expected = makeFlatVector<bool>(true);
 
   assertEqualVectors(expected, result);
 }
