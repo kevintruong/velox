@@ -85,11 +85,9 @@ int main(int argc, char** argv) {
       "size",
   };
 
+  // Required by spark_partition_id function.
   std::unordered_map<std::string, std::string> queryConfigs = {
-      // Required by spark_partition_id.
       {SparkQueryConfig::qualify(SparkQueryConfig::kPartitionId), "123"},
-      {facebook::velox::core::QueryConfig::kSimpleCaseNestedNullsAsValues,
-       "true"},
       {facebook::velox::core::QueryConfig::kSessionTimezone,
        "America/Los_Angeles"}};
 

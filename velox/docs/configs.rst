@@ -389,13 +389,6 @@ Expression Evaluation Configuration
        Functions whose tracking overhead exceeds this threshold are sampled at a rate of
        ceil(overhead_pct / max_overhead_pct). For example, with max_overhead=1.0, a function with 70% tracking overhead
        is sampled every 70th batch, bounding its effective overhead to ~1%. Must be greater than 0.
-   * - simple_case_nested_nulls_as_values
-     - boolean
-     - false
-     - Controls how the shared ``case`` special form compares nested nulls in simple CASE expressions.
-       By default (Presto), two arrays containing only a null element do not match. Spark clients must
-       set this property to ``true`` for each query so that the arrays match. A top-level NULL never matches
-       a WHEN value in either mode. Function registration order and prefixes do not affect this setting.
    * - legacy_cast
      - bool
      - false

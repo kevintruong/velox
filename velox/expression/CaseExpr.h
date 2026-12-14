@@ -15,7 +15,6 @@
  */
 #pragma once
 
-#include "velox/common/base/CompareFlags.h"
 #include "velox/expression/CaseExprBase.h"
 #include "velox/expression/FunctionCallToSpecialForm.h"
 #include "velox/expression/VectorFunction.h"
@@ -37,14 +36,12 @@ namespace facebook::velox::exec {
 ///   inputs_.back()     = ELSE result (present only when hasElseClause_)
 ///
 /// Compare each WHEN vector with the cached subject using vector equality.
-/// The query determines how to compare nested nulls. Top-level nulls never
-/// match, including when both sides are null.
+/// As in NULLIF, an indeterminate comparison does not match.
 class CaseExpr : public CaseExprBase {
  public:
   CaseExpr(
       TypePtr type,
       const std::vector<ExprPtr>& inputs,
-      CompareFlags::NullHandlingMode nullHandlingMode,
       bool inputsSupportFlatNoNullsFastPath);
 
   /// Coerces the subject and WHEN values to comparisonType.
@@ -68,8 +65,6 @@ class CaseExpr : public CaseExprBase {
       const VectorPtr& subject,
       EvalCtx& context,
       VectorPtr& result) override;
-
-  const CompareFlags::NullHandlingMode nullHandlingMode_;
 };
 
 class CaseCallToSpecialForm : public FunctionCallToSpecialForm {

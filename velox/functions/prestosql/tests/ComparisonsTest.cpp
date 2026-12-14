@@ -844,16 +844,12 @@ TEST_F(ComparisonsTest, caseSignatures) {
 }
 
 TEST_F(ComparisonsTest, simpleCaseNestedNulls) {
-  // A query can request Spark semantics even after Presto registration.
   const auto input = makeRowVector(
       {makeArrayVectorFromJson<int64_t>({"[null]", "null", "[1]"}),
        makeArrayVectorFromJson<int64_t>({"[null]", "null", "[1]"})});
   const auto sql = "case c0 when c1 then 1 when c0 then 2 else 0 end";
   test::assertEqualVectors(
       makeFlatVector<int64_t>({0, 0, 1}), evaluate(sql, input));
-  setQueryConfig(core::QueryConfig::kSimpleCaseNestedNullsAsValues, "true");
-  test::assertEqualVectors(
-      makeFlatVector<int64_t>({1, 0, 1}), evaluate(sql, input));
 }
 
 TEST_F(ComparisonsTest, simpleCaseWhenError) {

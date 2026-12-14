@@ -429,7 +429,6 @@ TEST_F(ComparisonsTest, caseSignaturesWithoutEquality) {
 }
 
 TEST_F(ComparisonsTest, simpleCaseNestedNulls) {
-  // Registering Spark functions must not change other queries' semantics.
   const auto input = makeRowVector(
       {makeArrayVectorFromJson<int64_t>({"[null]", "[2]", "null", "[3]"}),
        makeArrayVectorFromJson<int64_t>({"[null]", "[3]", "null", "null"}),
@@ -437,11 +436,6 @@ TEST_F(ComparisonsTest, simpleCaseNestedNulls) {
   const auto sql = "case c0 when c1 then 1 when c2 then 2 else 0 end";
   velox::test::assertEqualVectors(
       makeFlatVector<int64_t>({0, 2, 0, 2}), evaluate(sql, input));
-
-  // Spark treats nested nulls as values. Top-level nulls still never match.
-  setQueryConfig(core::QueryConfig::kSimpleCaseNestedNullsAsValues, "true");
-  velox::test::assertEqualVectors(
-      makeFlatVector<int64_t>({1, 2, 0, 2}), evaluate(sql, input));
 }
 
 TEST_F(ComparisonsTest, prefixedCase) {

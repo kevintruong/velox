@@ -14,7 +14,6 @@
  * limitations under the License.
  */
 #include <gtest/gtest.h>
-#include <algorithm>
 
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/core/QueryCtx.h"
@@ -50,23 +49,6 @@ TEST_F(QueryConfigTest, setConfig) {
   ASSERT_TRUE(config.isLegacyCast());
   EXPECT_EQ(config.requestDataSizesMaxWaitSec(), 12);
   EXPECT_TRUE(config.generateConstantMapsAsFlatMaps());
-}
-
-TEST_F(QueryConfigTest, simpleCaseNestedNullsAsValues) {
-  const auto& properties = QueryConfig::registeredProperties();
-  const auto it = std::find_if(
-      properties.begin(), properties.end(), [](const auto& property) {
-        return property.name == "simple_case_nested_nulls_as_values";
-      });
-  ASSERT_NE(it, properties.end());
-  EXPECT_EQ(it->type, config::ConfigPropertyType::kBoolean);
-  EXPECT_EQ(it->defaultValue, "false");
-
-  const QueryConfig defaults{{}};
-  const QueryConfig spark{
-      {{QueryConfig::kSimpleCaseNestedNullsAsValues, "true"}}};
-  EXPECT_FALSE(defaults.simpleCaseNestedNullsAsValues());
-  EXPECT_TRUE(spark.simpleCaseNestedNullsAsValues());
 }
 
 TEST_F(QueryConfigTest, invalidConfig) {

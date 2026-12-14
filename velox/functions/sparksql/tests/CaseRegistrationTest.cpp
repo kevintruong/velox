@@ -23,27 +23,23 @@ namespace {
 
 class CaseRegistrationTest : public SparkFunctionBaseTest {};
 
-TEST_F(CaseRegistrationTest, nestedNullsFollowQueryConfig) {
+TEST_F(CaseRegistrationTest, nestedNullsIgnoreRegistrationOrder) {
   const auto input = makeRowVector(
       {makeArrayVectorFromJson<int64_t>({"[null]", "null", "[2]"}),
        makeArrayVectorFromJson<int64_t>({"[null]", "null", "[3]"}),
        makeArrayVectorFromJson<int64_t>({"[0]", "null", "[2]"})});
   const auto sql = "case c0 when c1 then 1 when c2 then 2 else 0 end";
-  auto checkBothModes = [&] {
-    setQueryConfig(core::QueryConfig::kSimpleCaseNestedNullsAsValues, "false");
+  auto checkCase = [&] {
     velox::test::assertEqualVectors(
         makeFlatVector<int64_t>({0, 0, 2}), evaluate(sql, input));
-    setQueryConfig(core::QueryConfig::kSimpleCaseNestedNullsAsValues, "true");
-    velox::test::assertEqualVectors(
-        makeFlatVector<int64_t>({1, 0, 2}), evaluate(sql, input));
   };
 
   // The fixture registers Spark first. Re-register it after Presto to check
   // both orders with both dialects available in the same process.
   prestosql::registerAllScalarFunctions("presto.default.");
-  checkBothModes();
+  checkCase();
   sparksql::registerFunctions();
-  checkBothModes();
+  checkCase();
 }
 
 } // namespace

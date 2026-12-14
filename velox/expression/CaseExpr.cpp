@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 #include "velox/expression/CaseExpr.h"
-#include "velox/core/QueryConfig.h"
+#include "velox/common/base/CompareFlags.h"
 #include "velox/expression/CastExpr.h"
 #include "velox/expression/ExprConstants.h"
 #include "velox/type/TypeCoercer.h"
@@ -44,7 +44,6 @@ size_t numCasesFromInputs(const std::vector<ExprPtr>& inputs) {
 CaseExpr::CaseExpr(
     TypePtr type,
     const std::vector<ExprPtr>& inputs,
-    CompareFlags::NullHandlingMode nullHandlingMode,
     bool inputsSupportFlatNoNullsFastPath)
     : CaseExprBase(
           SpecialFormKind::kCase,
@@ -52,8 +51,7 @@ CaseExpr::CaseExpr(
           inputs,
           expression::kCase,
           /*hasSubject=*/true,
-          inputsSupportFlatNoNullsFastPath),
-      nullHandlingMode_{nullHandlingMode} {
+          inputsSupportFlatNoNullsFastPath) {
   VELOX_CHECK_GE(
       inputs_.size(),
       3,
@@ -101,17 +99,11 @@ ExprPtr CaseExpr::create(
     }
   }
 
-  const auto nullHandlingMode = config.simpleCaseNestedNullsAsValues()
-      ? CompareFlags::NullHandlingMode::kNullAsValue
-      : CompareFlags::NullHandlingMode::kNullAsIndeterminate;
   const bool inputsSupportFlatNoNullsFastPath =
       Expr::allSupportFlatNoNullsFastPath(inputs);
 
   return std::make_shared<CaseExpr>(
-      std::move(type),
-      std::move(inputs),
-      nullHandlingMode,
-      inputsSupportFlatNoNullsFastPath);
+      std::move(type), std::move(inputs), inputsSupportFlatNoNullsFastPath);
 }
 
 void CaseExpr::evalCondition(
@@ -136,11 +128,14 @@ void CaseExpr::evalCondition(
 
   context.ensureWritable(*eqRows, BOOLEAN(), result);
   auto* matches = result->asFlatVector<bool>();
+  // TODO: Use the dialect's rule here and in NULLIF. Spark treats nested
+  // nulls as values.
+  constexpr auto kNullHandlingMode =
+      CompareFlags::NullHandlingMode::kNullAsIndeterminate;
   context.applyToSelectedNoThrow(*eqRows, [&](vector_size_t row) {
-    // Top-level nulls never match. Only nested nulls follow the query mode.
     // An indeterminate comparison falls through to the next WHEN.
     const bool match = !subject->isNullAt(row) && !whenVector->isNullAt(row) &&
-        subject->equalValueAt(whenVector.get(), row, row, nullHandlingMode_)
+        subject->equalValueAt(whenVector.get(), row, row, kNullHandlingMode)
             .value_or(false);
     matches->set(row, match);
   });

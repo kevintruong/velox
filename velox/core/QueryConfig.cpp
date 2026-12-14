@@ -89,7 +89,6 @@ const std::vector<config::ConfigProperty>& QueryConfig::registeredProperties() {
     VELOX_REGISTER_QUERY_CONFIG(kExprAdaptiveCpuSampling);
     VELOX_REGISTER_QUERY_CONFIG(kExprAdaptiveCpuSamplingMaxOverheadPct);
     VELOX_REGISTER_QUERY_CONFIG(kExprDedupNonDeterministic);
-    VELOX_REGISTER_QUERY_CONFIG(kSimpleCaseNestedNullsAsValues);
     VELOX_REGISTER_QUERY_CONFIG(kExprMaxArraySizeInReduce);
     VELOX_REGISTER_QUERY_CONFIG(kExprMaxCompiledRegexes);
     VELOX_REGISTER_QUERY_CONFIG(kMinRowsForPeeling);
