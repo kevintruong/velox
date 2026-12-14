@@ -518,6 +518,13 @@ TEST(DuckParserTest, switchCase) {
       "switch(gt(\"a\",0),1,lt(\"a\",0),-1)",
       parseExpr("case when a > 0 then 1 when a < 0 then -1end")->toString());
 
+  // Explicit equality must use the registered function even when the
+  // conditions have the same left-hand side.
+  EXPECT_EQ(
+      "switch(eq(\"a\",1),10,eq(\"a\",2),20,0)",
+      parseExpr("case when a = 1 then 10 when a = 2 then 20 else 0 end")
+          ->toString());
+
   // Simple CASE emits "case" (subject evaluated once).
   EXPECT_EQ(
       "case(\"a\",1,x,5,y,z)",
@@ -824,6 +831,11 @@ TEST(DuckParserTest, parseWithPrefix) {
   EXPECT_EQ(
       "case(\"a\",1,10,2,20,0)",
       parseExpr("case a when 1 then 10 when 2 then 20 else 0 end", options)
+          ->toString());
+  EXPECT_EQ(
+      "switch(prefix.eq(\"a\",1),10,prefix.eq(\"a\",2),20,0)",
+      parseExpr(
+          "case when a = 1 then 10 when a = 2 then 20 else 0 end", options)
           ->toString());
   EXPECT_EQ(
       "switch(prefix.gt(\"a\",0),1,prefix.lt(\"a\",0),-1,0)",

@@ -712,13 +712,16 @@ core::ExprPtr parseCaseExpr(
   const auto& caseExpr = dynamic_cast<CaseExpression&>(expr);
   const auto& checks = caseExpr.case_checks;
 
-  // DuckDB's TransformCase synthesizes an equality without a source location
-  // for simple CASE. An explicit '=' in IF or searched CASE has a location.
-  const auto& firstWhen = *checks.front().when_expr;
-  const bool isGeneratedEquality =
-      firstWhen.type == ExpressionType::COMPARE_EQUAL &&
-      firstWhen.query_location == ::duckdb::DConstants::INVALID_INDEX;
-  if (checks.size() == 1 && !isGeneratedEquality) {
+  // DuckDB's TransformCase generates a comparison without a source location
+  // for each WHEN in simple CASE. Explicit '=' conditions in searched CASE
+  // and IF have a location and must keep their registered equality function.
+  const bool isSimpleCase =
+      std::all_of(checks.begin(), checks.end(), [](const auto& check) {
+        return check.when_expr->type == ExpressionType::COMPARE_EQUAL &&
+            check.when_expr->query_location ==
+            ::duckdb::DConstants::INVALID_INDEX;
+      });
+  if (checks.size() == 1 && !isSimpleCase) {
     const auto& check = checks.front();
 
     std::vector<core::ExprPtr> params{
@@ -729,72 +732,20 @@ core::ExprPtr parseCaseExpr(
     return callExpr("if", std::move(params), getAlias(expr), options);
   }
 
-  // Detect simple CASE: DuckDB rewrites `CASE subject WHEN val THEN res` into
-  // a searched CASE where each when_expr is `COMPARE_EQUAL(subject_copy, val)`.
-  // The original form is lost in the AST (DuckDB's CaseExpression has no field
-  // to distinguish the two). We reverse-engineer it by checking whether all
-  // when_exprs are equality comparisons with a structurally identical left-hand
-  // side (the subject), and if so emit "case" instead of "switch". CaseExpr
-  // evaluates the subject exactly once and reuses the cached vector for each
-  // WHEN comparison, avoiding re-evaluation of non-deterministic subjects
-  // (e.g. rand()).
-  //
-  // Note: this detection can also match a user-written searched CASE whose
-  // conditions happen to be `x = v1`, `x = v2`, ... with the same LHS. This
-  // is semantically equivalent to `CASE x WHEN v1 ... WHEN v2 ...` for
-  // deterministic subjects. For non-deterministic subjects the evaluation
-  // count changes from per-branch to once, but writing a searched CASE with
-  // repeated non-deterministic equality checks against the same expression
-  // is unlikely in practice.
-  {
-    bool allEqWithSameSubject = true;
-    const ComparisonExpression* firstComp =
-        dynamic_cast<const ComparisonExpression*>(&firstWhen);
-    const std::string subjectStr =
-        (firstComp && firstComp->type == ExpressionType::COMPARE_EQUAL)
-        ? firstComp->left->ToString()
-        : "";
-
-    if (!subjectStr.empty()) {
-      for (size_t i = 1; i < checks.size(); i++) {
-        const auto* comp = dynamic_cast<const ComparisonExpression*>(
-            checks[i].when_expr.get());
-        if (!comp || comp->type != ExpressionType::COMPARE_EQUAL ||
-            comp->left->ToString() != subjectStr) {
-          allEqWithSameSubject = false;
-          break;
-        }
-      }
-    } else {
-      allEqWithSameSubject = false;
-    }
-
-    if (allEqWithSameSubject) {
-      // Emit: case(subject, when_val_0, then_0, when_val_1, then_1,
-      //                       ..., [else])
-      std::vector<core::ExprPtr> inputs;
-      inputs.reserve(checks.size() * 2 + 2);
-      // Subject — parse from the left side of the first condition.
-      inputs.emplace_back(parseExpr(*firstComp->left, options));
-      for (const auto& check : checks) {
-        const auto& comp =
-            dynamic_cast<const ComparisonExpression&>(*check.when_expr);
-        inputs.emplace_back(parseExpr(*comp.right, options)); // WHEN value
-        inputs.emplace_back(parseExpr(*check.then_expr, options)); // THEN
-      }
-      auto elseExpr = parseExpr(*caseExpr.else_expr, options);
-      if (!isNullConstant(elseExpr)) {
-        inputs.emplace_back(elseExpr);
-      }
-      return callExpr("case", std::move(inputs), getAlias(expr), options);
-    }
-  }
-
-  // Searched CASE (or simple CASE that could not be detected): emit "switch".
   std::vector<core::ExprPtr> inputs;
-  inputs.reserve(checks.size() * 2 + 1);
-  for (auto& check : checks) {
-    inputs.emplace_back(parseExpr(*check.when_expr, options));
+  inputs.reserve(checks.size() * 2 + (isSimpleCase ? 2 : 1));
+  for (const auto& check : checks) {
+    if (isSimpleCase) {
+      const auto& comparison =
+          dynamic_cast<const ComparisonExpression&>(*check.when_expr);
+      // DuckDB copies the subject into each comparison. Evaluate it once.
+      if (inputs.empty()) {
+        inputs.emplace_back(parseExpr(*comparison.left, options));
+      }
+      inputs.emplace_back(parseExpr(*comparison.right, options));
+    } else {
+      inputs.emplace_back(parseExpr(*check.when_expr, options));
+    }
     inputs.emplace_back(parseExpr(*check.then_expr, options));
   }
 
@@ -803,7 +754,11 @@ core::ExprPtr parseCaseExpr(
     inputs.emplace_back(elseExpr);
   }
 
-  return callExpr("switch", std::move(inputs), getAlias(expr), options);
+  return callExpr(
+      isSimpleCase ? "case" : "switch",
+      std::move(inputs),
+      getAlias(expr),
+      options);
 }
 
 // Parse an CAST expression.
