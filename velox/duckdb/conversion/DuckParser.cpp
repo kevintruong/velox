@@ -712,7 +712,13 @@ core::ExprPtr parseCaseExpr(
   const auto& caseExpr = dynamic_cast<CaseExpression&>(expr);
   const auto& checks = caseExpr.case_checks;
 
-  if (checks.size() == 1) {
+  // DuckDB's TransformCase synthesizes an equality without a source location
+  // for simple CASE. An explicit '=' in IF or searched CASE has a location.
+  const auto& firstWhen = *checks.front().when_expr;
+  const bool isGeneratedEquality =
+      firstWhen.type == ExpressionType::COMPARE_EQUAL &&
+      firstWhen.query_location == ::duckdb::DConstants::INVALID_INDEX;
+  if (checks.size() == 1 && !isGeneratedEquality) {
     const auto& check = checks.front();
 
     std::vector<core::ExprPtr> params{
@@ -743,7 +749,7 @@ core::ExprPtr parseCaseExpr(
   {
     bool allEqWithSameSubject = true;
     const ComparisonExpression* firstComp =
-        dynamic_cast<const ComparisonExpression*>(checks[0].when_expr.get());
+        dynamic_cast<const ComparisonExpression*>(&firstWhen);
     const std::string subjectStr =
         (firstComp && firstComp->type == ExpressionType::COMPARE_EQUAL)
         ? firstComp->left->ToString()

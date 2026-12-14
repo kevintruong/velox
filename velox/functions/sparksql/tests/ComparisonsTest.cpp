@@ -428,6 +428,14 @@ TEST_F(ComparisonsTest, caseSignaturesWithoutEquality) {
   EXPECT_FALSE(complete);
 }
 
+TEST_F(ComparisonsTest, simpleCaseSingleWhen) {
+  const auto input =
+      makeRowVector({makeNullableFlatVector<int64_t>({1, 2, std::nullopt})});
+  velox::test::assertEqualVectors(
+      makeFlatVector<int64_t>({10, 0, 0}),
+      evaluate("case c0 when 1 then 10 else 0 end", input));
+}
+
 TEST_F(ComparisonsTest, simpleCaseNestedNulls) {
   const auto input = makeRowVector(
       {makeArrayVectorFromJson<int64_t>({"[null]", "[2]", "null", "[3]"}),
