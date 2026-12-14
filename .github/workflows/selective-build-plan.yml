@@ -384,6 +384,7 @@ jobs:
     container: ghcr.io/velox-foundation/velox-dev:adapters
     env:
       VELOX_DEPENDENCY_SOURCE: SYSTEM
+      DuckDB_SOURCE: AUTO
     outputs:
       cmake_targets: ${{ steps.read-targets.outputs.cmake_targets }}
       # 'full' if our targets came back empty (graph regenerated but the

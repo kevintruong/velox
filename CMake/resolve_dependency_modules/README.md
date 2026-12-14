@@ -38,7 +38,7 @@ by Velox. See details on bundling below.
 | mvfst             | v2026.09.07.00  | No       ||
 | fbthrift          | v2026.09.07.00  | No       ||
 | libstemmer        | 2.2.0           | Yes      ||
-| DuckDB (testing)  | 0.8.1           | Yes      ||
+| DuckDB (testing)  | 0.8.1           | Yes      | Must preserve comparison locations when copying CASE subjects. See Patches below. |
 | arrow             | 15.0.0          | Yes      ||
 | geos              | 3.10.7          | Yes      ||
 | s2geometry        | 0.12.0          | Yes      ||
@@ -63,6 +63,15 @@ They are in subfolders and not the root `CMake` folder, so they can selectively 
 `list(PREPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_LIST_DIR}/icu)`
 
 ## Patches
+
+DuckDB 0.8.1 needs [setup-duckdb.patch](../../scripts/setup-duckdb.patch) to
+distinguish explicit equality from generated comparisons in nested CASE
+expressions. The setup scripts and bundled build apply this patch. CMake checks
+system installations by running a comparison copy test. If the check fails or
+cannot run, `DuckDB_SOURCE=AUTO` selects the bundled build and
+`DuckDB_SOURCE=SYSTEM` stops configuration. Cross-compilers can set
+`CMAKE_CROSSCOMPILING_EMULATOR` to run the check.
+
 Some dependencies require us to patch them to make them work seamlessly with velox. If a dependency is updated the patche(s) used for it need to be checked for necessary changes. The easiest way to do this, is to check the cmake log for the patch step of the dependency, it will contain a line from git with the notice `patch does not apply` and the build will most likely fail.
 
 There are two common reasons to patch a dependency:
