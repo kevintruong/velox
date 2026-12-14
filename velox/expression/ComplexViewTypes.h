@@ -916,14 +916,18 @@ class RowView {
       const CompareFlags flags,
       bool hasIndeterminate = false) const {
     if constexpr (Is < sizeof...(T)) {
-      auto result =
-          std::get<Is>(*childReaders_)
-              ->baseVector()
-              ->compare(
-                  std::get<Is>(*other.childReaders_)->baseVector(),
-                  std::get<Is>(*childReaders_)->index(offset_),
-                  std::get<Is>(*other.childReaders_)->index(other.offset_),
-                  flags);
+      const auto& left = *std::get<Is>(*childReaders_);
+      const auto& right = *std::get<Is>(*other.childReaders_);
+      // A dictionary can add nulls that are absent from the base vector.
+      const bool leftNull = !left.isSet(offset_);
+      const bool rightNull = !right.isSet(other.offset_);
+      const auto result = leftNull || rightNull
+          ? BaseVector::compareNulls(leftNull, rightNull, flags)
+          : left.baseVector()->compare(
+                right.baseVector(),
+                left.index(offset_),
+                right.index(other.offset_),
+                flags);
       if (result.has_value() && result.value() != 0) {
         return result;
       }

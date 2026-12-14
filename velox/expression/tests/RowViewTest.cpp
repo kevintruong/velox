@@ -371,6 +371,38 @@ TEST_F(NullFreeRowViewTest, e2eCompare) {
   e2eComparisonTest();
 }
 
+TEST_F(NullableRowViewTest, compareDictionaryNulls) {
+  // The dictionary masks a 7 in rows 0 and 2. Row 3 exposes the same 7.
+  auto child = BaseVector::wrapInDictionary(
+      makeNulls(4, [](auto i) { return i == 0 || i == 2; }),
+      makeIndices(std::vector<vector_size_t>{0, 1, 0, 0}),
+      4,
+      makeFlatVector<int32_t>({7, 8}));
+  auto rows = makeRowVector(
+      {makeNullableFlatVector<int32_t>({std::nullopt, std::nullopt, 1, 1}),
+       child});
+  DecodedVector decoded;
+  exec::VectorReader<Row<int32_t, int32_t>> reader(decode(decoded, *rows));
+
+  using NullHandlingMode = CompareFlags::NullHandlingMode;
+  const auto flags =
+      CompareFlags::equality(NullHandlingMode::kNullAsIndeterminate);
+  // (NULL, NULL) vs. (NULL, 8) has no definitive mismatch.
+  EXPECT_EQ(reader[0].compare(reader[1], flags), kIndeterminate);
+  EXPECT_EQ(reader[1].compare(reader[0], flags), kIndeterminate);
+
+  // (1, NULL) and (1, 7) differ even though both point to the same base row.
+  const auto nullAsValue =
+      CompareFlags::equality(NullHandlingMode::kNullAsValue);
+  EXPECT_NE(reader[2].compare(reader[3], nullAsValue).value(), 0);
+
+  const CompareFlags ordering{
+      .nullHandlingMode = NullHandlingMode::kNullAsIndeterminate};
+  VELOX_ASSERT_THROW(
+      reader[2].compare(reader[3], ordering),
+      "Ordering nulls is not supported");
+}
+
 TEST_F(NullableRowViewTest, materialize) {
   auto result = evaluate(
       "row_constructor(1, 'hi', array_constructor(1, 2, null::bigint))",
