@@ -134,7 +134,7 @@ void CaseExpr::evalCondition(
       CompareFlags::NullHandlingMode::kNullAsIndeterminate;
   context.applyToSelectedNoThrow(*eqRows, [&](vector_size_t row) {
     // An indeterminate comparison falls through to the next WHEN.
-    const bool match = !subject->isNullAt(row) && !whenVector->isNullAt(row) &&
+    const bool match =
         subject->equalValueAt(whenVector.get(), row, row, kNullHandlingMode)
             .value_or(false);
     matches->set(row, match);

@@ -913,7 +913,8 @@ class RowView {
   template <std::size_t Is = 0>
   std::optional<int32_t> compareImpl(
       const RowView& other,
-      const CompareFlags flags) const {
+      const CompareFlags flags,
+      bool hasIndeterminate = false) const {
     if constexpr (Is < sizeof...(T)) {
       auto result =
           std::get<Is>(*childReaders_)
@@ -923,14 +924,16 @@ class RowView {
                   std::get<Is>(*childReaders_)->index(offset_),
                   std::get<Is>(*other.childReaders_)->index(other.offset_),
                   flags);
-      if (!result.has_value()) {
-        return std::nullopt;
-      }
-      if (result.value() != 0) {
+      if (result.has_value() && result.value() != 0) {
         return result;
       }
 
-      return compareImpl<Is + 1>(other, flags);
+      // A later field can still prove the rows unequal.
+      return compareImpl<Is + 1>(
+          other, flags, hasIndeterminate || !result.has_value());
+    }
+    if (hasIndeterminate) {
+      return kIndeterminate;
     }
     return 0;
   }

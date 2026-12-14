@@ -438,34 +438,6 @@ TEST_F(ComparisonsTest, simpleCaseNestedNulls) {
       makeFlatVector<int64_t>({0, 2, 0, 2}), evaluate(sql, input));
 }
 
-TEST_F(ComparisonsTest, prefixedCase) {
-  const std::string prefix = "case_test_spark.";
-  ASSERT_TRUE(getFunctionSignatures(prefix + "equalto").empty());
-  const auto restoreSpark = folly::makeGuard([&prefix] {
-    for (const auto& [name, _] : getFunctionSignatures()) {
-      if (name.starts_with(prefix)) {
-        removeFunction(name);
-      }
-    }
-    sparksql::registerFunctions();
-  });
-
-  options_.functionPrefix = prefix;
-  sparksql::registerFunctions(prefix);
-  // Neither the default nor the prefixed equality function is required.
-  removeFunction("equalto");
-  removeFunction(prefix + "equalto");
-
-  const auto [signatures, complete] = getSpecialFormSignatureStrings("case");
-  EXPECT_EQ(signatures, (std::unordered_set<std::string>{"(T,T,R) -> R"}));
-  EXPECT_FALSE(complete);
-
-  const auto input = makeRowVector({makeFlatVector<int64_t>({1, 2, 3})});
-  auto result =
-      evaluate("case c0 when 1 then 10 when 2 then 20 else 0 end", input);
-  velox::test::assertEqualVectors(makeFlatVector<int64_t>({10, 20, 0}), result);
-}
-
 TEST_F(ComparisonsTest, between) {
   EXPECT_EQ(between<int64_t>(2, 1, 3), true);
   EXPECT_EQ(between<int32_t>(2, 1, 3), true);

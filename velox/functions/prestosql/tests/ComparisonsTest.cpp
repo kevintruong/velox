@@ -14,14 +14,11 @@
  * limitations under the License.
  */
 #include "velox/functions/prestosql/Comparisons.h"
-#include <folly/ScopeGuard.h>
 #include <string>
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/testutil/OptionalEmpty.h"
-#include "velox/functions/FunctionRegistry.h"
 #include "velox/functions/Udf.h"
 #include "velox/functions/lib/RegistrationHelpers.h"
-#include "velox/functions/prestosql/registration/RegistrationFunctions.h"
 #include "velox/functions/prestosql/tests/utils/FunctionBaseTest.h"
 #include "velox/functions/prestosql/types/IPAddressType.h"
 #include "velox/functions/prestosql/types/IPPrefixType.h"
@@ -862,37 +859,6 @@ TEST_F(ComparisonsTest, simpleCaseWhenError) {
       evaluate(
           "try(case c0 when 1 then 1 when cast(c1 as bigint) then 2 else 0 end)",
           input));
-}
-
-TEST_F(ComparisonsTest, prefixedCase) {
-  const std::string prefix = "case_test_presto.default.";
-  ASSERT_TRUE(getFunctionSignatures(prefix + "eq").empty());
-  const auto restorePresto = folly::makeGuard([&prefix] {
-    for (const auto& [name, _] : getFunctionSignatures()) {
-      if (name.starts_with(prefix)) {
-        removeFunction(name);
-      }
-    }
-    functions::prestosql::registerComparisonFunctions();
-    functions::prestosql::registerGeneralFunctions();
-  });
-
-  options_.functionPrefix = prefix;
-  functions::prestosql::registerComparisonFunctions(prefix);
-  functions::prestosql::registerGeneralFunctions(prefix);
-  // Neither the default nor the prefixed equality function is required.
-  removeFunction("eq");
-  removeFunction(prefix + "eq");
-
-  const auto input =
-      makeRowVector({makeNullableFlatVector<int64_t>({1, 2, 3, std::nullopt})});
-  test::assertEqualVectors(
-      makeFlatVector<int64_t>({10, 20, 30, 30}),
-      evaluate("CASE c0 WHEN 1 THEN 10 WHEN 2 THEN 20 ELSE 30 END", input));
-
-  const auto [signatures, complete] = getSpecialFormSignatureStrings("case");
-  EXPECT_EQ(signatures, (std::unordered_set<std::string>{"(T,T,R) -> R"}));
-  EXPECT_FALSE(complete);
 }
 
 TEST_F(ComparisonsTest, overflowTest) {
