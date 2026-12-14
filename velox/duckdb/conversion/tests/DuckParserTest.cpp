@@ -532,6 +532,38 @@ TEST(DuckParserTest, switchCase) {
           ->toString());
 }
 
+TEST(DuckParserTest, nestedCaseSubject) {
+  ParseOptions options;
+  options.functionPrefix = "prefix.";
+  // DuckDB copies the subject of a simple CASE into each WHEN comparison.
+  // Explicit conditions inside that copy must keep their own operands.
+  EXPECT_EQ(
+      "case(switch(prefix.eq(\"a\",1),10,prefix.eq(\"b\",2),20,0),20,100,0)",
+      parseExpr(
+          "case (case when a = 1 then 10 when b = 2 then 20 else 0 end) "
+          "when 20 then 100 else 0 end",
+          options)
+          ->toString());
+  EXPECT_EQ(
+      "case(switch(prefix.eq(\"a\",1),10,prefix.eq(\"a\",2),20,0),10,100,20,200)",
+      parseExpr(
+          "case (case when a = 1 then 10 when a = 2 then 20 else 0 end) "
+          "when 10 then 100 when 20 then 200 end",
+          options)
+          ->toString());
+  EXPECT_EQ(
+      "case(if(prefix.eq(\"a\",1),10,0),10,100,0)",
+      parseExpr("case if(a = 1, 10, 0) when 10 then 100 else 0 end", options)
+          ->toString());
+  EXPECT_EQ(
+      "case(case(\"a\",1,10,2,20,0),20,100,0)",
+      parseExpr(
+          "case (case a when 1 then 10 when 2 then 20 else 0 end) "
+          "when 20 then 100 else 0 end",
+          options)
+          ->toString());
+}
+
 TEST(DuckParserTest, invalid) {
   // Invalid.
   EXPECT_THROW(parseExpr(""), std::exception);

@@ -46,6 +46,7 @@ RUN dnf -y install "tzdata-${CENTOS_TZDATA_VERSION}.noarch" || \
 COPY scripts/setup-helper-functions.sh /
 COPY scripts/setup-versions.sh /
 COPY scripts/setup-common.sh /
+COPY scripts/setup-duckdb.patch /
 COPY scripts/setup-centos9.sh /
 COPY CMake/resolve_dependency_modules/arrow/arrow-testing-boost.patch /
 COPY CMake/resolve_dependency_modules/arrow/cmake-compatibility.patch /

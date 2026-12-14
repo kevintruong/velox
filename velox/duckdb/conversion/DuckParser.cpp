@@ -703,6 +703,27 @@ bool isNullConstant(const core::ExprPtr& expr) {
 
   return false;
 }
+
+// DuckDB copies the subject of a simple CASE into a generated equality for
+// every WHEN. Explicit comparisons have source locations, including when
+// copied as part of a nested CASE.
+ParsedExpression* simpleCaseSubject(const CaseExpression& expr) {
+  ParsedExpression* subject = nullptr;
+  for (const auto& check : expr.case_checks) {
+    const auto& condition = *check.when_expr;
+    if (condition.type != ExpressionType::COMPARE_EQUAL ||
+        condition.query_location != ::duckdb::DConstants::INVALID_INDEX) {
+      return nullptr;
+    }
+    const auto& comparison =
+        dynamic_cast<const ComparisonExpression&>(condition);
+    if (subject && !subject->Equals(*comparison.left)) {
+      return nullptr;
+    }
+    subject = comparison.left.get();
+  }
+  return subject;
+}
 } // namespace
 
 // Parse an IF()/CASE expression.
@@ -711,17 +732,8 @@ core::ExprPtr parseCaseExpr(
     const ParseOptions& options) {
   const auto& caseExpr = dynamic_cast<CaseExpression&>(expr);
   const auto& checks = caseExpr.case_checks;
-
-  // DuckDB's TransformCase generates a comparison without a source location
-  // for each WHEN in simple CASE. Explicit '=' conditions in searched CASE
-  // and IF have a location and must keep their registered equality function.
-  const bool isSimpleCase =
-      std::all_of(checks.begin(), checks.end(), [](const auto& check) {
-        return check.when_expr->type == ExpressionType::COMPARE_EQUAL &&
-            check.when_expr->query_location ==
-            ::duckdb::DConstants::INVALID_INDEX;
-      });
-  if (checks.size() == 1 && !isSimpleCase) {
+  auto* subject = simpleCaseSubject(caseExpr);
+  if (checks.size() == 1 && !subject) {
     const auto& check = checks.front();
 
     std::vector<core::ExprPtr> params{
@@ -733,15 +745,14 @@ core::ExprPtr parseCaseExpr(
   }
 
   std::vector<core::ExprPtr> inputs;
-  inputs.reserve(checks.size() * 2 + (isSimpleCase ? 2 : 1));
+  inputs.reserve(checks.size() * 2 + (subject ? 2 : 1));
+  if (subject) {
+    inputs.emplace_back(parseExpr(*subject, options));
+  }
   for (const auto& check : checks) {
-    if (isSimpleCase) {
+    if (subject) {
       const auto& comparison =
           dynamic_cast<const ComparisonExpression&>(*check.when_expr);
-      // DuckDB copies the subject into each comparison. Evaluate it once.
-      if (inputs.empty()) {
-        inputs.emplace_back(parseExpr(*comparison.left, options));
-      }
       inputs.emplace_back(parseExpr(*comparison.right, options));
     } else {
       inputs.emplace_back(parseExpr(*check.when_expr, options));
@@ -755,10 +766,7 @@ core::ExprPtr parseCaseExpr(
   }
 
   return callExpr(
-      isSimpleCase ? "case" : "switch",
-      std::move(inputs),
-      getAlias(expr),
-      options);
+      subject ? "case" : "switch", std::move(inputs), getAlias(expr), options);
 }
 
 // Parse an CAST expression.
