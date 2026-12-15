@@ -21,7 +21,7 @@
 
 namespace facebook::velox::exec {
 
-/// Simple CASE expression — evaluates the subject exactly once per row.
+/// Simple CASE expression.
 ///
 ///   CASE subject
 ///     WHEN val  THEN result
@@ -35,7 +35,9 @@ namespace facebook::velox::exec {
 ///   inputs_[2*i + 2]   = THEN result for case i
 ///   inputs_.back()     = ELSE result (present only when hasElseClause_)
 ///
-/// Compare each WHEN vector with the cached subject using vector equality.
+/// Lowering simple CASE to SwitchExpr would evaluate a non-deterministic
+/// subject such as rand() once per WHEN. CaseExpr evaluates the subject once
+/// per row and compares the cached value with each WHEN using vector equality.
 /// As in NULLIF, an indeterminate comparison does not match.
 class CaseExpr : public CaseExprBase {
  public:
@@ -43,14 +45,6 @@ class CaseExpr : public CaseExprBase {
       TypePtr type,
       const std::vector<ExprPtr>& inputs,
       bool inputsSupportFlatNoNullsFastPath);
-
-  /// Coerces the subject and WHEN values to comparisonType.
-  static ExprPtr create(
-      TypePtr type,
-      std::vector<ExprPtr> inputs,
-      const TypePtr& comparisonType,
-      bool trackCpuUsage,
-      const core::QueryConfig& config);
 
   /// Generates standard SQL CASE syntax so that the round-trip in testToSql
   /// produces an identical expression tree.  The base Expr::toSql() would emit
@@ -70,7 +64,8 @@ class CaseExpr : public CaseExprBase {
 class CaseCallToSpecialForm : public FunctionCallToSpecialForm {
  public:
   /// Returns the type of the first THEN clause. Throws if:
-  ///   - fewer than 3 arguments are provided, or
+  ///   - fewer than 3 arguments are provided,
+  ///   - a WHEN value has a different type from the subject, or
   ///   - THEN (and optional ELSE) clause types are inconsistent.
   TypePtr resolveType(const std::vector<TypePtr>& argTypes) override;
 

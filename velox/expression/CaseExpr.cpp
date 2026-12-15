@@ -15,31 +15,11 @@
  */
 #include "velox/expression/CaseExpr.h"
 #include "velox/common/base/CompareFlags.h"
-#include "velox/expression/CastExpr.h"
 #include "velox/expression/ExprConstants.h"
 #include "velox/type/TypeCoercer.h"
 #include "velox/vector/FlatVector.h"
 
 namespace facebook::velox::exec {
-
-namespace {
-
-// Returns true when the total number of inputs is consistent with the
-// case layout: 1 (subject) + 2*N (when/then pairs) + 0 or 1 (else).
-// Equivalently the count after removing the subject must be even (no else) or
-// odd (with else).
-bool hasElseClause(const std::vector<ExprPtr>& inputs) {
-  // total = 1 + 2*N         → (total - 1) is even  → no else
-  // total = 1 + 2*N + 1 = 2*(N+1)  → (total - 1) is odd → has else
-  return (inputs.size() - 1) % 2 == 1;
-}
-
-size_t numCasesFromInputs(const std::vector<ExprPtr>& inputs) {
-  bool hasElse = hasElseClause(inputs);
-  return (inputs.size() - 1 - (hasElse ? 1 : 0)) / 2;
-}
-
-} // namespace
 
 CaseExpr::CaseExpr(
     TypePtr type,
@@ -70,40 +50,6 @@ CaseExpr::CaseExpr(
         subjectType->toString(),
         inputs_[2 * i + 1]->type()->toString());
   }
-}
-
-// static
-ExprPtr CaseExpr::create(
-    TypePtr type,
-    std::vector<ExprPtr> inputs,
-    const TypePtr& comparisonType,
-    bool /* trackCpuUsage */,
-    const core::QueryConfig& config) {
-  VELOX_CHECK_GE(
-      inputs.size(),
-      3,
-      "CASE requires at least 3 compiled children: subject, when, then");
-
-  const size_t numCases = numCasesFromInputs(inputs);
-
-  // Cast the subject and each WHEN value to the same comparison type.
-  CastCallToSpecialForm castForm;
-  if (*inputs[0]->type() != *comparisonType) {
-    inputs[0] = castForm.constructSpecialForm(
-        comparisonType, {inputs[0]}, false, config);
-  }
-  for (size_t i = 0; i < numCases; ++i) {
-    if (*inputs[2 * i + 1]->type() != *comparisonType) {
-      inputs[2 * i + 1] = castForm.constructSpecialForm(
-          comparisonType, {inputs[2 * i + 1]}, false, config);
-    }
-  }
-
-  const bool inputsSupportFlatNoNullsFastPath =
-      Expr::allSupportFlatNoNullsFastPath(inputs);
-
-  return std::make_shared<CaseExpr>(
-      std::move(type), std::move(inputs), inputsSupportFlatNoNullsFastPath);
 }
 
 void CaseExpr::evalCondition(
@@ -175,6 +121,14 @@ TypePtr CaseCallToSpecialForm::resolveType(
   const TypePtr& resultType = argTypes[2];
 
   for (size_t i = 0; i < numCases; i++) {
+    const auto& whenType = argTypes[2 * i + 1];
+    VELOX_CHECK(
+        *whenType == *argTypes[0],
+        "All WHEN values must have the same type as the subject. "
+        "Expected {}, got {}.",
+        argTypes[0]->toString(),
+        whenType->toString());
+
     const auto& thenType = argTypes[2 * i + 2];
     VELOX_CHECK(
         *thenType == *resultType,
@@ -206,9 +160,7 @@ TypePtr CaseCallToSpecialForm::resolveTypeWithCoercions(
   const bool hasElse = (argTypes.size() % 2 == 0);
   const size_t numCases = (argTypes.size() - 1 - (hasElse ? 1 : 0)) / 2;
 
-  // Determine the comparison type: the least-common super-type of the subject
-  // and all WHEN values.  The ExprCompiler will insert CastExprs for any
-  // argument whose type doesn't already match the comparison type.
+  // Find the common type for the subject and all WHEN values.
   TypePtr comparisonType = argTypes[0]; // start with the subject type
   for (size_t i = 0; i < numCases; i++) {
     const auto& whenType = argTypes[2 * i + 1];
@@ -286,46 +238,11 @@ ExprPtr CaseCallToSpecialForm::constructSpecialForm(
     const TypePtr& type,
     std::vector<ExprPtr>&& compiledChildren,
     bool /* trackCpuUsage */,
-    const core::QueryConfig& config) {
-  VELOX_CHECK_GE(
-      compiledChildren.size(), 3, "case requires at least 3 compiled children");
-
-  const size_t numCases = numCasesFromInputs(compiledChildren);
-
-  // Align the subject and WHEN value types for vector comparison.
-  //
-  // Although resolveTypeWithCoercions already computes these coercions, the
-  // Velox type resolver (parse::TypeResolver) never calls it. It only calls
-  // resolveType, which validates THEN/ELSE types but not subject/WHEN types.
-  // The resolver handles mismatches via brute-force implicit casts that
-  // permute each argument independently — but that does not guarantee a
-  // group of arguments (subject + all WHEN values) converge to a common
-  // type. SwitchExpr avoids this because its inputs are already fully-typed
-  // boolean conditions (e.g. eq(c0, 7) is resolved before SwitchExpr sees
-  // it). CaseExpr receives the raw subject and WHEN values as separate
-  // inputs, so it must reconcile their types here.
-  TypePtr comparisonType = compiledChildren[0]->type();
-  for (size_t i = 0; i < numCases; i++) {
-    const auto& whenType = compiledChildren[2 * i + 1]->type();
-    if (*whenType != *comparisonType) {
-      auto common = TypeCoercer::defaults().leastCommonSuperType(
-          comparisonType, whenType);
-      VELOX_CHECK_NOT_NULL(
-          common,
-          "case: subject type '{}' and WHEN value type '{}' have "
-          "no common super-type.",
-          comparisonType->toString(),
-          whenType->toString());
-      comparisonType = common;
-    }
-  }
-
-  return CaseExpr::create(
-      type,
-      std::move(compiledChildren),
-      comparisonType,
-      /*trackCpuUsage=*/false,
-      config);
+    const core::QueryConfig& /*config*/) {
+  const bool inputsSupportFlatNoNullsFastPath =
+      Expr::allSupportFlatNoNullsFastPath(compiledChildren);
+  return std::make_shared<CaseExpr>(
+      type, std::move(compiledChildren), inputsSupportFlatNoNullsFastPath);
 }
 
 SpecialFormSignatures CaseCallToSpecialForm::signatures() const {

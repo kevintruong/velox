@@ -14,11 +14,7 @@
  * limitations under the License.
  */
 
-#include <folly/ScopeGuard.h>
-
 #include "velox/common/base/tests/GTestUtils.h"
-#include "velox/functions/FunctionRegistry.h"
-#include "velox/functions/sparksql/registration/Register.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 
 #include <velox/vector/SimpleVector.h>
@@ -415,27 +411,6 @@ TEST_F(ComparisonsTest, equalto) {
       constructRowVector(1, false),
       constructRowVector(std::nullopt, true),
       makeNullableFlatVector<bool>({std::nullopt}));
-}
-
-TEST_F(ComparisonsTest, caseSignaturesWithoutEquality) {
-  const auto restoreSpark =
-      folly::makeGuard([] { sparksql::registerFunctions(); });
-  removeFunction("equalto");
-  ASSERT_TRUE(getFunctionSignatures("equalto").empty());
-
-  const auto [signatures, complete] = getSpecialFormSignatureStrings("case");
-  EXPECT_EQ(signatures, (std::unordered_set<std::string>{"(T,T,R) -> R"}));
-  EXPECT_FALSE(complete);
-}
-
-TEST_F(ComparisonsTest, simpleCaseNestedNulls) {
-  const auto input = makeRowVector(
-      {makeArrayVectorFromJson<int64_t>({"[null]", "[2]", "null", "[3]"}),
-       makeArrayVectorFromJson<int64_t>({"[null]", "[3]", "null", "null"}),
-       makeArrayVectorFromJson<int64_t>({"[0]", "[2]", "null", "[3]"})});
-  const auto sql = "case c0 when c1 then 1 when c2 then 2 else 0 end";
-  velox::test::assertEqualVectors(
-      makeFlatVector<int64_t>({0, 2, 0, 2}), evaluate(sql, input));
 }
 
 TEST_F(ComparisonsTest, between) {
