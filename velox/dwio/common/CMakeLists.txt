@@ -68,7 +68,6 @@ velox_add_library(
   Writer.cpp
   WriterFactory.cpp
   HEADERS
-  AdaptiveBloomFilter.h
   Adaptor.h
   Arena.h
   BitConcatenation.h

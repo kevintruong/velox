@@ -31,7 +31,6 @@ endif()
 
 add_executable(
   velox_dwio_common_test
-  AdaptiveBloomFilterTest.cpp
   BitConcatenationTest.cpp
   BitPackDecoderTest.cpp
   ChainedBufferTests.cpp

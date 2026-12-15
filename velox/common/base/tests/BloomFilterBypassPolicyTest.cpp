@@ -14,57 +14,53 @@
  * limitations under the License.
  */
 
-#include "velox/dwio/common/AdaptiveBloomFilter.h"
+#include "velox/common/base/BloomFilterBypassPolicy.h"
 
 #include <limits>
 
 #include <gtest/gtest.h>
 
-namespace facebook::velox::dwio::common {
+namespace facebook::velox {
 namespace {
 
-using Decision = AdaptiveBloomFilter::Decision;
+using Decision = BloomFilterBypassPolicy::Decision;
 
-TEST(AdaptiveBloomFilterTest, bypassAtThreshold) {
-  AdaptiveBloomFilter filter(4, 50);
+TEST(BloomFilterBypassPolicyTest, bypassAtThreshold) {
+  BloomFilterBypassPolicy filter(4, 50);
   filter.observe(0, 0);
   EXPECT_EQ(filter.decision(), Decision::kSampling);
-  filter.observe(2, 1);
-  EXPECT_EQ(filter.decision(), Decision::kSampling);
-  filter.observe(2, 1);
-  EXPECT_EQ(filter.decision(), Decision::kBypass);
+  EXPECT_EQ(filter.observe(2, 1), Decision::kSampling);
+  EXPECT_EQ(filter.observe(2, 1), Decision::kBypass);
   filter.observe(4, 0);
   EXPECT_EQ(filter.decision(), Decision::kBypass);
 }
 
-TEST(AdaptiveBloomFilterTest, keepBelowThreshold) {
-  AdaptiveBloomFilter filter(4, 50);
+TEST(BloomFilterBypassPolicyTest, keepBelowThreshold) {
+  BloomFilterBypassPolicy filter(4, 50);
   filter.observe(2, 1);
-  filter.observe(2, 0);
-  EXPECT_EQ(filter.decision(), Decision::kKeep);
-  filter.observe(4, 4);
-  EXPECT_EQ(filter.decision(), Decision::kKeep);
+  EXPECT_EQ(filter.observe(2, 0), Decision::kKeep);
+  EXPECT_EQ(filter.observe(4, 4), Decision::kKeep);
 }
 
-TEST(AdaptiveBloomFilterTest, crossingBatchUsesWideCounts) {
+TEST(BloomFilterBypassPolicyTest, crossingBatchUsesWideCounts) {
   constexpr auto kMaxRows = std::numeric_limits<uint64_t>::max();
-  AdaptiveBloomFilter filter(kMaxRows, 100);
+  BloomFilterBypassPolicy filter(kMaxRows, 100);
   filter.observe(kMaxRows - 1, kMaxRows - 1);
   EXPECT_EQ(filter.decision(), Decision::kSampling);
   filter.observe(3, 2);
   EXPECT_EQ(filter.decision(), Decision::kKeep);
 
-  AdaptiveBloomFilter allAccepted(kMaxRows, 100);
+  BloomFilterBypassPolicy allAccepted(kMaxRows, 100);
   allAccepted.observe(kMaxRows - 1, kMaxRows - 1);
   EXPECT_EQ(allAccepted.decision(), Decision::kSampling);
   allAccepted.observe(3, 3);
   EXPECT_EQ(allAccepted.decision(), Decision::kBypass);
 
-  AdaptiveBloomFilter belowHalf(kMaxRows, 50);
+  BloomFilterBypassPolicy belowHalf(kMaxRows, 50);
   belowHalf.observe(kMaxRows - 1, (kMaxRows - 1) / 2);
   belowHalf.observe(3, 0);
   EXPECT_EQ(belowHalf.decision(), Decision::kKeep);
 }
 
 } // namespace
-} // namespace facebook::velox::dwio::common
+} // namespace facebook::velox

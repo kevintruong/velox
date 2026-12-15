@@ -20,30 +20,31 @@
 
 #include "velox/common/base/Exceptions.h"
 
-namespace facebook::velox::dwio::common {
+namespace facebook::velox {
 
-/// Samples a Bloom filter once per reader split. The row minimum must be
+/// Samples whole batches until minRows is reached, then keeps the decision
+/// for the lifetime of the caller's probe or split. The row minimum must be
 /// positive and the pass percentage must be in [1, 100].
-class AdaptiveBloomFilter {
+class BloomFilterBypassPolicy {
  public:
   enum class Decision { kSampling, kKeep, kBypass };
 
-  AdaptiveBloomFilter(uint64_t minRows, uint32_t passPercent)
+  BloomFilterBypassPolicy(uint64_t minRows, uint32_t passPercent)
       : minRows_(minRows), passPercent_(passPercent) {
     VELOX_DCHECK_GT(minRows_, 0);
     VELOX_DCHECK_GT(passPercent_, 0);
     VELOX_DCHECK_LE(passPercent_, 100);
   }
 
-  void observe(uint64_t tested, uint64_t accepted) {
+  Decision observe(uint64_t tested, uint64_t accepted) {
     if (decision_ != Decision::kSampling || tested == 0) {
-      return;
+      return decision_;
     }
     VELOX_DCHECK_LE(accepted, tested);
     if (tested < minRows_ - tested_) {
       tested_ += tested;
       accepted_ += accepted;
-      return;
+      return decision_;
     }
 
     // The batch crossing the minimum can bring the total past UINT64_MAX.
@@ -52,6 +53,7 @@ class AdaptiveBloomFilter {
     decision_ = totalAccepted * 100 >= totalTested * passPercent_
         ? Decision::kBypass
         : Decision::kKeep;
+    return decision_;
   }
 
   Decision decision() const {
@@ -66,4 +68,4 @@ class AdaptiveBloomFilter {
   Decision decision_{Decision::kSampling};
 };
 
-} // namespace facebook::velox::dwio::common
+} // namespace facebook::velox

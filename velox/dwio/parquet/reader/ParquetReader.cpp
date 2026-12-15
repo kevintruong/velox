@@ -23,7 +23,7 @@
 #include <thrift/lib/cpp2/FieldRef.h>
 
 #include "velox/common/Casts.h"
-#include "velox/dwio/common/AdaptiveBloomFilter.h"
+#include "velox/common/base/BloomFilterBypassPolicy.h"
 #include "velox/dwio/common/ParquetFieldId.h"
 #include "velox/dwio/common/StatisticsBuilder.h"
 #include "velox/dwio/parquet/common/ParquetRuntimeStats.h"
@@ -1905,8 +1905,8 @@ class ParquetRowReader::Impl {
             ParquetRuntimeStats::kAdaptiveBloomRowsTested, tested);
         splitStats_.accumulateStat(
             ParquetRuntimeStats::kAdaptiveBloomRowsAccepted, accepted);
-        advisoryBloomPolicy_->observe(tested, accepted);
-        if (advisoryBloomPolicy_->decision() == Decision::kKeep) {
+        if (advisoryBloomPolicy_->observe(tested, accepted) ==
+            Decision::kKeep) {
           splitStats_.accumulateStat(
               ParquetRuntimeStats::kAdaptiveBloomKeptSplits, 1);
         }
@@ -1963,7 +1963,7 @@ class ParquetRowReader::Impl {
   }
 
  private:
-  using Decision = dwio::common::AdaptiveBloomFilter::Decision;
+  using Decision = BloomFilterBypassPolicy::Decision;
 
   void initializeAdaptiveBloom() {
     const auto& binding = options_.advisoryBloomFilter();
@@ -2073,7 +2073,7 @@ class ParquetRowReader::Impl {
 
   TypePtr requestedType_;
   common::ScanSpec* advisoryBloomField_{nullptr};
-  std::optional<dwio::common::AdaptiveBloomFilter> advisoryBloomPolicy_;
+  std::optional<BloomFilterBypassPolicy> advisoryBloomPolicy_;
   int64_t advisoryBloomBypassedRows_{0};
 
   dwio::common::SplitStats splitStats_;
