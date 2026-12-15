@@ -356,29 +356,28 @@ class OpCallStatus {
 };
 
 struct PushdownFilters {
+  struct Binding {
+    common::FilterPtr filter;
+    // Node version at the last change to this channel.
+    uint64_t version{0};
+    // Only the original, unmerged filter may be advisory.
+    bool advisory{false};
+  };
+
   void mergeFilter(
       column_index_t channel,
       const common::FilterPtr& filter,
       bool advisory = false) {
-    auto& current = filters[channel];
-    if (advisory && !current) {
-      advisoryFilters_.emplace(channel, filter.get());
-    } else if (!advisoryFilters_.empty()) {
-      advisoryFilters_.erase(channel);
-    }
-    common::Filter::merge(filter, current);
-    ++version;
+    auto& binding = bindings_[channel];
+    const bool unmerged = !binding.filter;
+    common::Filter::merge(filter, binding.filter);
+    binding.advisory = advisory && unmerged;
+    binding.version = ++version;
   }
 
-  bool isAdvisory(column_index_t channel) const {
-    const auto it = advisoryFilters_.find(channel);
-    return it != advisoryFilters_.end() &&
-        it->second == filters.at(channel).get();
+  const Binding& binding(column_index_t channel) const {
+    return bindings_.at(channel);
   }
-
-  /// Keep a single instance across drivers so that we do not need to repeatedly
-  /// merge them in different drivers.
-  folly::F14FastMap<column_index_t, common::FilterPtr> filters;
 
   /// Incremented as bindings change, while holding this node's write lock.
   uint64_t version{0};
@@ -398,9 +397,8 @@ struct PushdownFilters {
   folly::F14FastSet<column_index_t> producedFilters;
 
  private:
-  /// Records only the original unmerged filter at a channel. Any intersection,
-  /// including with a static filter or another advisory producer, clears it.
-  folly::F14FastMap<column_index_t, const common::Filter*> advisoryFilters_;
+  // Shared across drivers. Only mergeFilter updates a channel's binding.
+  folly::F14FastMap<column_index_t, Binding> bindings_;
 };
 
 /// Pushdown filters on nodes in the pipeline.  Locks must be acquired in the

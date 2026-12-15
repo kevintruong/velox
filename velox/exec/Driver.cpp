@@ -1241,7 +1241,7 @@ int Driver::pushdownFilters(
     if (lkSource->producedFilters.contains(i)) {
       // Another driver of the node produced the filter.
       auto lkTarget = pushdownFilters_->at(j).rlock();
-      VELOX_CHECK_NOT_NULL(lkTarget->filters.at(channel));
+      VELOX_CHECK_NOT_NULL(lkTarget->binding(channel).filter);
       VELOX_CHECK(lkTarget->dynamicFilteredColumns.contains(channel));
     } else {
       auto filter = makeFilter(i);

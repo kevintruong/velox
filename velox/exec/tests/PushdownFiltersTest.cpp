@@ -22,23 +22,45 @@
 namespace facebook::velox::exec {
 namespace {
 
+TEST(PushdownFiltersTest, versionTracksLastMergeOnEachChannel) {
+  PushdownFilters target;
+  const auto first = std::make_shared<common::BigintRange>(1, 5, false);
+  const auto second = std::make_shared<common::BigintRange>(3, 7, false);
+  target.mergeFilter(0, first, true);
+  const auto initial = target.version;
+  EXPECT_GT(initial, 0);
+  EXPECT_EQ(target.binding(0).version, initial);
+
+  target.mergeFilter(1, second);
+  const auto other = target.version;
+  EXPECT_GT(other, initial);
+  EXPECT_EQ(target.binding(0).version, initial);
+  EXPECT_EQ(target.binding(1).version, other);
+
+  target.mergeFilter(0, second);
+  EXPECT_GT(target.version, other);
+  EXPECT_EQ(target.binding(0).version, target.version);
+  EXPECT_EQ(target.binding(1).version, other);
+  EXPECT_FALSE(target.binding(0).advisory);
+}
+
 TEST(PushdownFiltersTest, onlyUnmergedBindingIsAdvisory) {
   PushdownFilters target;
   const auto advisory = std::make_shared<common::BigintRange>(1, 5, false);
   target.mergeFilter(0, advisory, true);
-  EXPECT_TRUE(target.isAdvisory(0));
-  EXPECT_EQ(target.filters.at(0), advisory);
+  EXPECT_TRUE(target.binding(0).advisory);
+  EXPECT_EQ(target.binding(0).filter, advisory);
 
   const auto mandatory = std::make_shared<common::BigintRange>(3, 7, false);
   target.mergeFilter(1, mandatory);
-  EXPECT_TRUE(target.isAdvisory(0));
-  EXPECT_FALSE(target.isAdvisory(1));
+  EXPECT_TRUE(target.binding(0).advisory);
+  EXPECT_FALSE(target.binding(1).advisory);
 
   target.mergeFilter(0, mandatory);
-  EXPECT_FALSE(target.isAdvisory(0));
-  EXPECT_FALSE(target.filters.at(0)->testInt64(1));
-  EXPECT_TRUE(target.filters.at(0)->testInt64(4));
-  EXPECT_FALSE(target.filters.at(0)->testInt64(7));
+  EXPECT_FALSE(target.binding(0).advisory);
+  EXPECT_FALSE(target.binding(0).filter->testInt64(1));
+  EXPECT_TRUE(target.binding(0).filter->testInt64(4));
+  EXPECT_FALSE(target.binding(0).filter->testInt64(7));
 }
 
 TEST(PushdownFiltersTest, mergedBindingCannotBecomeAdvisory) {
@@ -47,17 +69,17 @@ TEST(PushdownFiltersTest, mergedBindingCannotBecomeAdvisory) {
   const auto second = std::make_shared<common::BigintRange>(3, 7, false);
   target.mergeFilter(0, first);
   target.mergeFilter(0, second, true);
-  EXPECT_FALSE(target.isAdvisory(0));
-  EXPECT_FALSE(target.filters.at(0)->testInt64(1));
-  EXPECT_TRUE(target.filters.at(0)->testInt64(4));
-  EXPECT_FALSE(target.filters.at(0)->testInt64(7));
+  EXPECT_FALSE(target.binding(0).advisory);
+  EXPECT_FALSE(target.binding(0).filter->testInt64(1));
+  EXPECT_TRUE(target.binding(0).filter->testInt64(4));
+  EXPECT_FALSE(target.binding(0).filter->testInt64(7));
 
   target.mergeFilter(1, first, true);
   target.mergeFilter(1, second, true);
-  EXPECT_FALSE(target.isAdvisory(1));
-  EXPECT_FALSE(target.filters.at(1)->testInt64(1));
-  EXPECT_TRUE(target.filters.at(1)->testInt64(4));
-  EXPECT_FALSE(target.filters.at(1)->testInt64(7));
+  EXPECT_FALSE(target.binding(1).advisory);
+  EXPECT_FALSE(target.binding(1).filter->testInt64(1));
+  EXPECT_TRUE(target.binding(1).filter->testInt64(4));
+  EXPECT_FALSE(target.binding(1).filter->testInt64(7));
 }
 
 } // namespace

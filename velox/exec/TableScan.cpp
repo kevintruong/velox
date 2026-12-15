@@ -31,7 +31,7 @@ void installOrdinaryDynamicFilters(
     connector::DataSource& dataSource,
     const PushdownFilters& filters) {
   for (const auto channel : filters.dynamicFilteredColumns) {
-    dataSource.addDynamicFilter(channel, filters.filters.at(channel));
+    dataSource.addDynamicFilter(channel, filters.binding(channel).filter);
   }
 }
 
@@ -581,8 +581,9 @@ void TableScan::installDynamicFilters(
     return;
   }
   for (const auto channel : filters.dynamicFilteredColumns) {
-    const auto& filter = filters.filters.at(channel);
-    const bool advisory = !preloadedSplit_ && filters.isAdvisory(channel);
+    const auto& binding = filters.binding(channel);
+    const auto& filter = binding.filter;
+    const bool advisory = !preloadedSplit_ && binding.advisory;
     const auto it = installedDynamicFilters_.find(channel);
     if (it != installedDynamicFilters_.end() && it->second.filter == filter &&
         it->second.advisory == advisory) {
