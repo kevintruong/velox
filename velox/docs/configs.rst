@@ -222,9 +222,11 @@ Generic Configuration
      - 0
      - Experimental pass percentage at or above which Parquet bypasses an
        eligible native join Bloom filter for the rest of the split.
-       Set both sampling settings to nonzero values to enable adaptive bypass.
-       Valid enabled percentages are 1 through 100. Row-group pruning and
-       required predicates continue to apply.
+       Set both sampling settings and
+       ``hash_probe_bloom_filter_pushdown_max_size`` to nonzero values.
+       Valid enabled percentages are 1 through 100. Preloaded splits always
+       use ordinary filtering. Row-group pruning and required predicates
+       continue to apply.
    * - bypass_hash_probe_bloom_filter_min_rows
      - integer
      - 0

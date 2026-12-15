@@ -1972,15 +1972,9 @@ class ParquetRowReader::Impl {
     }
     auto& field =
         readerBase_->options().scanSpec()->getChildByChannel(binding->channel);
-    const auto* bloom =
-        dynamic_cast<const common::BigintValuesUsingBloomFilter*>(
-            field.filter());
-    if (bloom && bloom == binding->filter.get() && !bloom->hasExactFilter() &&
-        binding->minRows > 0 && binding->passPercent > 0 &&
-        binding->passPercent <= 100 && field.readFromFile() &&
-        field.projectOut() && !field.hasTransform() && !field.deltaUpdate() &&
-        !field.valueHook() && field.numMetadataFilters() == 0 &&
-        field.subscript() >= 0 &&
+    if (binding->isEligible(field) && field.readFromFile() &&
+        !field.deltaUpdate() && !field.valueHook() &&
+        field.numMetadataFilters() == 0 && field.subscript() >= 0 &&
         field.subscript() < columnReader_->children().size()) {
       const auto* keyReader = columnReader_->children()[field.subscript()];
       const auto& fileType = keyReader->fileType().type();

@@ -274,6 +274,9 @@ struct AdvisoryBloomFilterOptions {
   velox::common::FilterPtr filter;
   uint64_t minRows;
   uint32_t passPercent;
+
+  /// Check the installed binding at delivery and again when the reader opens.
+  bool isEligible(const velox::common::ScanSpec& field) const;
 };
 
 /// Options for creating a RowReader.

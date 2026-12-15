@@ -589,14 +589,12 @@ void FileDataSource::addAdvisoryDynamicFilter(
   addDynamicFilter(outputChannel, filter);
 
   const auto& name = field.fieldName();
-  const auto* bloom =
-      dynamic_cast<const common::BigintValuesUsingBloomFilter*>(filter.get());
-  if (advisoryBloomConflict_ || replacesUnrelatedFilter || minRows == 0 ||
-      passPercent == 0 || passPercent > 100 || !bloom ||
-      bloom->hasExactFilter() || field.filterForMetadata() != filter.get() ||
-      !field.projectOut() ||
+  dwio::common::AdvisoryBloomFilterOptions binding{
+      outputChannel, filter, minRows, passPercent};
+  if (advisoryBloomConflict_ || replacesUnrelatedFilter ||
+      !binding.isEligible(field) ||
       field.columnType() != common::ScanSpec::ColumnType::kRegular ||
-      field.hasTransform() || columnPostProcessors_[outputChannel] ||
+      columnPostProcessors_[outputChannel] ||
       extractionColumns_.contains(outputChannel) ||
       remainingFilterColumns_.contains(name) ||
       std::any_of(
@@ -605,8 +603,7 @@ void FileDataSource::addAdvisoryDynamicFilter(
           [&](const auto& entry) { return entry.first.baseName() == name; })) {
     return;
   }
-  advisoryBloomFilter_ = dwio::common::AdvisoryBloomFilterOptions{
-      outputChannel, filter, minRows, passPercent};
+  advisoryBloomFilter_ = std::move(binding);
 }
 
 void FileDataSource::fireScanBatchCallback(core::ScanBatchEvent event) {
