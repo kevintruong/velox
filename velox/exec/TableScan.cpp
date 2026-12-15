@@ -14,6 +14,9 @@
  * limitations under the License.
  */
 #include "velox/exec/TableScan.h"
+
+#include <optional>
+
 #include "velox/common/testutil/TestValue.h"
 #include "velox/common/time/Timer.h"
 #include "velox/connectors/ConnectorRegistry.h"
@@ -379,12 +382,7 @@ bool TableScan::getSplit() {
       connectorSplit->connectorId,
       "Got splits with different connector IDs");
 
-  const bool preloadedSplit = connectorSplit->dataSource != nullptr;
-  if (preloadedSplit_ != preloadedSplit) {
-    preloadedSplit_ = preloadedSplit;
-    installedDynamicFilterVersion_.reset();
-  }
-
+  preloadedSplit_ = connectorSplit->dataSource != nullptr;
   if (dataSource_ == nullptr) {
     connectorQueryCtx_ = operatorCtx_->createConnectorQueryCtx(
         connectorSplit->connectorId, planNodeId(), connectorPool_);
@@ -415,7 +413,7 @@ bool TableScan::getSplit() {
        },
        &debugString_});
 
-  if (preloadedSplit) {
+  if (preloadedSplit_) {
     ++numPreloadedSplits_;
     // The AsyncSource returns a unique_ptr to a shared_ptr. The unique_ptr
     // will be nullptr if there was a cancellation.
@@ -438,12 +436,8 @@ bool TableScan::getSplit() {
             connectorSplit->dataSource->prepareTiming().wallNanos,
             RuntimeCounter::Unit::kNanos));
     dataSource_->setFromDataSource(std::move(preparedDataSource));
-    if (adaptiveBloomFilterEnabled()) {
-      // A preloaded reader opens with ordinary filters. Refresh its bindings
-      // before reading, then allow advisory delivery again on a regular split.
-      installedDynamicFilters_.clear();
-      installedDynamicFilterVersion_.reset();
-    }
+    // The adopted reader opened with ordinary filters. Refresh its bindings.
+    dynamicFilterCursor_ = {};
   } else {
     uint64_t addSplitTimeUs{0};
     {
@@ -577,31 +571,22 @@ void TableScan::installDynamicFilters(
     installOrdinaryDynamicFilters(source, filters);
     return;
   }
-  if (installedDynamicFilterVersion_ == filters.version) {
-    return;
-  }
-  for (const auto channel : filters.dynamicFilteredColumns) {
-    const auto& binding = filters.binding(channel);
-    const auto& filter = binding.filter;
-    const bool advisory = !preloadedSplit_ && binding.advisory;
-    const auto it = installedDynamicFilters_.find(channel);
-    if (it != installedDynamicFilters_.end() && it->second.filter == filter &&
-        it->second.advisory == advisory) {
-      continue;
-    }
-    if (advisory) {
-      source.addAdvisoryDynamicFilter(
-          channel,
-          filter,
-          adaptiveBloomFilterMinRows_,
-          adaptiveBloomFilterPassPercent_);
-    } else {
-      source.addDynamicFilter(channel, filter);
-    }
-    installedDynamicFilters_.insert_or_assign(
-        channel, InstalledDynamicFilter{filter, advisory});
-  }
-  installedDynamicFilterVersion_ = filters.version;
+  dynamicFilterCursor_.forEachChanged(
+      filters,
+      !preloadedSplit_,
+      [&](column_index_t channel,
+          const common::FilterPtr& filter,
+          bool advisory) {
+        if (advisory) {
+          source.addAdvisoryDynamicFilter(
+              channel,
+              filter,
+              adaptiveBloomFilterMinRows_,
+              adaptiveBloomFilterPassPercent_);
+        } else {
+          source.addDynamicFilter(channel, filter);
+        }
+      });
 }
 
 int32_t TableScan::calculateBatchSize() {

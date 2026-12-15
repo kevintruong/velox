@@ -15,13 +15,12 @@
  */
 #pragma once
 
-#include <optional>
 #include <string_view>
 
-#include <folly/container/F14Map.h>
 #include <folly/stop_watch.h>
 
 #include "velox/core/PlanNode.h"
+#include "velox/exec/Driver.h"
 #include "velox/exec/Operator.h"
 #include "velox/exec/ScaledScanController.h"
 
@@ -144,13 +143,7 @@ class TableScan : public SourceOperator {
   std::unique_ptr<connector::DataSource> dataSource_;
   bool preloadedSplit_{false};
 
-  struct InstalledDynamicFilter {
-    common::FilterPtr filter;
-    bool advisory;
-  };
-  folly::F14FastMap<column_index_t, InstalledDynamicFilter>
-      installedDynamicFilters_;
-  std::optional<uint64_t> installedDynamicFilterVersion_;
+  PushdownFilters::Cursor dynamicFilterCursor_;
 
   bool noMoreSplits_ = false;
 

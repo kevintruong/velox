@@ -364,6 +364,34 @@ struct PushdownFilters {
     bool advisory{false};
   };
 
+  /// One cursor per data source. The caller holds the node lock and starts
+  /// with a fresh cursor whenever the data source is replaced.
+  class Cursor {
+   public:
+    template <typename Install>
+    void forEachChanged(
+        const PushdownFilters& filters,
+        bool allowAdvisory,
+        Install&& install) {
+      const bool modeChanged = allowAdvisory != allowAdvisory_;
+      if (version_ == filters.version && !modeChanged) {
+        return;
+      }
+      for (const auto channel : filters.dynamicFilteredColumns) {
+        const auto& binding = filters.binding(channel);
+        if (binding.version > version_ || (binding.advisory && modeChanged)) {
+          install(channel, binding.filter, allowAdvisory && binding.advisory);
+        }
+      }
+      version_ = filters.version;
+      allowAdvisory_ = allowAdvisory;
+    }
+
+   private:
+    uint64_t version_{0};
+    bool allowAdvisory_{false};
+  };
+
   void mergeFilter(
       column_index_t channel,
       const common::FilterPtr& filter,
