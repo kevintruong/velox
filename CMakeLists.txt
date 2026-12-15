@@ -331,6 +331,10 @@ if(${VELOX_ENABLE_DUCKDB})
     endif()
   endif()
   velox_resolve_dependency(DuckDB)
+  # DuckDB 0.8.1 installs its header path separately from the imported target.
+  if(DuckDB_SOURCE STREQUAL "SYSTEM" AND DuckDB_INCLUDE_DIRS)
+    target_include_directories(duckdb_static INTERFACE ${DuckDB_INCLUDE_DIRS})
+  endif()
 endif()
 
 if(VELOX_ENABLE_FAISS_GPU AND NOT VELOX_ENABLE_CUDF)

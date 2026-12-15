@@ -24,5 +24,6 @@ endif()
 
 add_executable(check_duckdb CheckDuckDB.cpp)
 target_compile_features(check_duckdb PRIVATE cxx_std_20)
+target_include_directories(check_duckdb PRIVATE ${DuckDB_INCLUDE_DIRS})
 target_link_libraries(check_duckdb PRIVATE duckdb_static)
 add_custom_target(check_locations ALL COMMAND check_duckdb)
