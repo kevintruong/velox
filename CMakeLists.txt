@@ -303,38 +303,7 @@ endif()
 
 if(${VELOX_ENABLE_DUCKDB})
   velox_set_source(DuckDB)
-  # Probe in a separate project. Importing an incompatible duckdb_static here
-  # would prevent the bundled build from declaring its own target.
-  if(DuckDB_SOURCE STREQUAL "AUTO" OR DuckDB_SOURCE STREQUAL "SYSTEM")
-    block(PROPAGATE duckdb_preserves_locations)
-      list(
-        APPEND CMAKE_TRY_COMPILE_PLATFORM_VARIABLES
-        DuckDB_DIR DuckDB_ROOT CMAKE_PREFIX_PATH CMAKE_MODULE_PATH CMAKE_CROSSCOMPILING_EMULATOR
-      )
-      try_compile(
-        duckdb_preserves_locations
-        PROJECT CheckDuckDB
-        SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/CMake/resolve_dependency_modules/duckdb/check"
-        NO_CACHE
-      )
-    endblock()
-    if(NOT duckdb_preserves_locations)
-      if(DuckDB_SOURCE STREQUAL "SYSTEM")
-        message(
-          FATAL_ERROR
-          "System DuckDB must preserve comparison locations on copy for nested CASE. "
-          "Rebuild DuckDB using scripts/setup-duckdb.patch or set DuckDB_SOURCE=BUNDLED."
-        )
-      endif()
-      message(STATUS "No compatible system DuckDB found. Using bundled DuckDB.")
-      set(DuckDB_SOURCE BUNDLED)
-    endif()
-  endif()
   velox_resolve_dependency(DuckDB)
-  # DuckDB 0.8.1 installs its header path separately from the imported target.
-  if(DuckDB_SOURCE STREQUAL "SYSTEM" AND DuckDB_INCLUDE_DIRS)
-    target_include_directories(duckdb_static INTERFACE ${DuckDB_INCLUDE_DIRS})
-  endif()
 endif()
 
 if(VELOX_ENABLE_FAISS_GPU AND NOT VELOX_ENABLE_CUDF)

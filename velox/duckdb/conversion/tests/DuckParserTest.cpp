@@ -495,18 +495,6 @@ TEST(DuckParserTest, ifCase) {
       parseExpr("case when a > 0 then 1 else 0 end")->toString());
 }
 
-TEST(DuckParserTest, singleWhen) {
-  EXPECT_EQ(
-      "case(\"a\",1,10,0)",
-      parseExpr("case a when 1 then 10 else 0 end")->toString());
-  EXPECT_EQ(
-      "case(\"a\",1,10)", parseExpr("case a when 1 then 10 end")->toString());
-  EXPECT_EQ(
-      "if(eq(\"a\",1),10,0)",
-      parseExpr("case when a = 1 then 10 else 0 end")->toString());
-  EXPECT_EQ("if(eq(\"a\",1),10,0)", parseExpr("if(a = 1, 10, 0)")->toString());
-}
-
 TEST(DuckParserTest, switchCase) {
   EXPECT_EQ(
       "switch(gt(\"a\",0),1,lt(\"a\",0),-1,0)",
@@ -518,49 +506,10 @@ TEST(DuckParserTest, switchCase) {
       "switch(gt(\"a\",0),1,lt(\"a\",0),-1)",
       parseExpr("case when a > 0 then 1 when a < 0 then -1end")->toString());
 
-  // Explicit equality must use the registered function even when the
-  // conditions have the same left-hand side.
-  EXPECT_EQ(
-      "switch(eq(\"a\",1),10,eq(\"a\",2),20,0)",
-      parseExpr("case when a = 1 then 10 when a = 2 then 20 else 0 end")
-          ->toString());
-
   // Simple CASE emits "case" (subject evaluated once).
   EXPECT_EQ(
       "case(\"a\",1,x,5,y,z)",
       parseExpr("case a when 1 then 'x' when 5 then 'y' else 'z' end")
-          ->toString());
-}
-
-TEST(DuckParserTest, nestedCaseSubject) {
-  ParseOptions options;
-  options.functionPrefix = "prefix.";
-  // DuckDB copies the subject of a simple CASE into each WHEN comparison.
-  // Explicit conditions inside that copy must keep their own operands.
-  EXPECT_EQ(
-      "case(switch(prefix.eq(\"a\",1),10,prefix.eq(\"b\",2),20,0),20,100,0)",
-      parseExpr(
-          "case (case when a = 1 then 10 when b = 2 then 20 else 0 end) "
-          "when 20 then 100 else 0 end",
-          options)
-          ->toString());
-  EXPECT_EQ(
-      "case(switch(prefix.eq(\"a\",1),10,prefix.eq(\"a\",2),20,0),10,100,20,200)",
-      parseExpr(
-          "case (case when a = 1 then 10 when a = 2 then 20 else 0 end) "
-          "when 10 then 100 when 20 then 200 end",
-          options)
-          ->toString());
-  EXPECT_EQ(
-      "case(if(prefix.eq(\"a\",1),10,0),10,100,0)",
-      parseExpr("case if(a = 1, 10, 0) when 10 then 100 else 0 end", options)
-          ->toString());
-  EXPECT_EQ(
-      "case(case(\"a\",1,10,2,20,0),20,100,0)",
-      parseExpr(
-          "case (case a when 1 then 10 when 2 then 20 else 0 end) "
-          "when 20 then 100 else 0 end",
-          options)
           ->toString());
 }
 
@@ -858,16 +807,8 @@ TEST(DuckParserTest, parseWithPrefix) {
   EXPECT_EQ("dot(\"a\",\"b\")", parseExpr("(a).b", options)->toString());
   EXPECT_EQ("if(99,1,0)", parseExpr("if(99, 1, 0)", options)->toString());
   EXPECT_EQ(
-      "case(\"a\",1,10,0)",
-      parseExpr("case a when 1 then 10 else 0 end", options)->toString());
-  EXPECT_EQ(
       "case(\"a\",1,10,2,20,0)",
       parseExpr("case a when 1 then 10 when 2 then 20 else 0 end", options)
-          ->toString());
-  EXPECT_EQ(
-      "switch(prefix.eq(\"a\",1),10,prefix.eq(\"a\",2),20,0)",
-      parseExpr(
-          "case when a = 1 then 10 when a = 2 then 20 else 0 end", options)
           ->toString());
   EXPECT_EQ(
       "switch(prefix.gt(\"a\",0),1,prefix.lt(\"a\",0),-1,0)",

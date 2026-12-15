@@ -124,7 +124,6 @@ jobs:
     env:
       CCACHE_DIR: ${{ github.workspace }}/ccache
       VELOX_DEPENDENCY_SOURCE: SYSTEM
-      DuckDB_SOURCE: AUTO
       cudf_SOURCE: BUNDLED
       CUDA_VERSION: '12.9'
       USE_CLANG: "${{ inputs.use-clang && 'true' || 'false' }}"
@@ -690,7 +689,6 @@ jobs:
     env:
       CCACHE_DIR: ${{ github.workspace }}/ccache
       VELOX_DEPENDENCY_SOURCE: SYSTEM
-      DuckDB_SOURCE: AUTO
       cudf_SOURCE: BUNDLED
       CUDA_VERSION: '12.9'
     steps:
@@ -878,7 +876,6 @@ jobs:
         id: build
         env:
           VELOX_DEPENDENCY_SOURCE: SYSTEM
-          DuckDB_SOURCE: AUTO
           ICU_SOURCE: SYSTEM
           LibXml2_SOURCE: BUNDLED
           # Use BUNDLED gflags to provide PIC static gflags for .so plugins.
@@ -1131,7 +1128,6 @@ jobs:
         id: build
         env:
           VELOX_DEPENDENCY_SOURCE: SYSTEM
-          DuckDB_SOURCE: AUTO
           LibXml2_SOURCE: BUNDLED
           simdjson_SOURCE: BUNDLED
           gRPC_SOURCE: SYSTEM
@@ -1211,7 +1207,6 @@ jobs:
     env:
       CCACHE_DIR: ${{ github.workspace }}/ccache
       VELOX_DEPENDENCY_SOURCE: SYSTEM
-      DuckDB_SOURCE: AUTO
     outputs:
       build-outcome: ${{ steps.build.outcome }}
       build-failure-details: ${{ steps.build-errors.outputs.build-failure-details }}

@@ -128,13 +128,6 @@ function install_fbthrift {
 function install_duckdb {
   if $BUILD_DUCKDB; then
     wget_and_untar https://github.com/duckdb/duckdb/archive/refs/tags/"${DUCKDB_VERSION}".tar.gz duckdb
-    # Preserve explicit comparisons when DuckDB copies a CASE subject.
-    local patch_file
-    patch_file="$(realpath "$SCRIPT_DIR/setup-duckdb.patch")"
-    (
-      cd "${DEPENDENCY_DIR}/duckdb" || exit 1
-      git apply --reverse --check "$patch_file" 2>/dev/null || git apply "$patch_file"
-    ) || return 1
     # DuckDB uses git commands to retrieve version information during the build,
     # which works with git clone. To prevent incorrectly using the parent project's
     # git version when building from a tarball, we define GIT_COMMIT_HASH to skip

@@ -3666,22 +3666,11 @@ TEST_P(ParameterizedExprTest, castExceptionContext) {
 TEST_P(ParameterizedExprTest, switchExceptionContext) {
   ASSERT_VELOX_EXCEPTION(
       evaluate(
-          "case when c0 = 7 then c0 / 0 else 0 end",
-          makeRowVector({makeFlatVector(std::vector<int64_t>{7})})),
-      errorWith(
-          "divide(c0, 0:BIGINT)",
-          "Top-level Expression: switch(eq(c0, 7:BIGINT), divide(c0, 0:BIGINT), 0:BIGINT)",
-          "division by zero"));
-}
-
-TEST_P(ParameterizedExprTest, caseExceptionContext) {
-  ASSERT_VELOX_EXCEPTION(
-      evaluate(
           "case c0 when 7 then c0 / 0 else 0 end",
           makeRowVector({makeFlatVector(std::vector<int64_t>{7})})),
       errorWith(
           "divide(c0, 0:BIGINT)",
-          "Top-level Expression: case(c0, 7:BIGINT, divide(c0, 0:BIGINT), 0:BIGINT)",
+          "Top-level Expression: switch(eq(c0, 7:BIGINT), divide(c0, 0:BIGINT), 0:BIGINT)",
           "division by zero"));
 }
 

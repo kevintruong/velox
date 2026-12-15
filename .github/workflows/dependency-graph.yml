@@ -47,7 +47,6 @@ jobs:
     container: ghcr.io/velox-foundation/velox-dev:adapters
     env:
       VELOX_DEPENDENCY_SOURCE: SYSTEM
-      DuckDB_SOURCE: AUTO
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
