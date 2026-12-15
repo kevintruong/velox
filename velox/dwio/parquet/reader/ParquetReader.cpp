@@ -1678,7 +1678,7 @@ class ParquetRowReader::Impl {
         requestedType_,
         readerBase_->schemaWithId(), // Id is schema id
         params,
-        *options_.scanSpec());
+        *readerBase_->options().scanSpec());
     columnReader_->setIsTopLevel();
 
     initializeAdaptiveBloom();
@@ -1695,7 +1695,7 @@ class ParquetRowReader::Impl {
     // FileDataSource shares the ScanSpec with the next split.
     if (advisoryBloomField_ && advisoryBloomField_->advisoryBloomBypassed()) {
       advisoryBloomField_->setAdvisoryBloomBypassed(false);
-      options_.scanSpec()->resetCachedValues(false);
+      readerBase_->options().scanSpec()->resetCachedValues(false);
     }
   }
 
@@ -1947,7 +1947,7 @@ class ParquetRowReader::Impl {
   void resetFilterCaches() {
     if (advisoryBloomPolicy_) {
       advisoryBloomField_->setAdvisoryBloomBypassed(false);
-      options_.scanSpec()->resetCachedValues(true);
+      readerBase_->options().scanSpec()->resetCachedValues(true);
       advisoryBloomField_ = nullptr;
       advisoryBloomPolicy_.reset();
       splitStats_.accumulateStat(
@@ -1970,7 +1970,8 @@ class ParquetRowReader::Impl {
     if (!binding) {
       return;
     }
-    auto& field = options_.scanSpec()->getChildByChannel(binding->channel);
+    auto& field =
+        readerBase_->options().scanSpec()->getChildByChannel(binding->channel);
     const auto* bloom =
         dynamic_cast<const common::BigintValuesUsingBloomFilter*>(
             field.filter());
@@ -2006,7 +2007,7 @@ class ParquetRowReader::Impl {
       case Decision::kBypass:
         if (!advisoryBloomField_->advisoryBloomBypassed()) {
           advisoryBloomField_->setAdvisoryBloomBypassed(true);
-          options_.scanSpec()->resetCachedValues(true);
+          readerBase_->options().scanSpec()->resetCachedValues(true);
           columnReader_->resetFilterCaches();
           splitStats_.accumulateStat(
               ParquetRuntimeStats::kAdaptiveBloomBypassedSplits, 1);
