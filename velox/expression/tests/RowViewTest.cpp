@@ -371,6 +371,36 @@ TEST_F(NullFreeRowViewTest, e2eCompare) {
   e2eComparisonTest();
 }
 
+TEST_F(NullableRowViewTest, e2eCompare) {
+  using TestRow = Row<int32_t, float>;
+  registerFunction<EqFunction, bool, TestRow, TestRow>({"nullable_row_eq"});
+  registerFunction<NeqFunction, bool, TestRow, TestRow>({"nullable_row_neq"});
+  registerFunction<LtFunction, bool, TestRow, TestRow>({"nullable_row_lt"});
+
+  const auto lhs = makeRowVector(
+      {makeNullableFlatVector<int32_t>({std::nullopt, std::nullopt, 1, 1}),
+       makeNullableFlatVector<float>({1, 1, std::nullopt, 1})});
+  const auto rhs = makeRowVector(
+      {makeNullableFlatVector<int32_t>({std::nullopt, std::nullopt, 2, 1}),
+       makeNullableFlatVector<float>({1, 2, std::nullopt, 1})});
+  const auto input = makeRowVector({lhs, rhs});
+
+  // Equality can be decided by the second field even when the first is null.
+  assertEqualVectors(
+      makeNullableFlatVector<bool>({std::nullopt, false, false, true}),
+      evaluate("nullable_row_eq(c0, c1)", input));
+  assertEqualVectors(
+      makeNullableFlatVector<bool>({std::nullopt, true, true, false}),
+      evaluate("nullable_row_neq(c0, c1)", input));
+
+  VELOX_ASSERT_USER_THROW(
+      evaluate("nullable_row_lt(c0, c1)", input),
+      "Ordering nulls is not supported");
+  assertEqualVectors(
+      makeNullableFlatVector<bool>({std::nullopt, std::nullopt, true, false}),
+      evaluate("try(nullable_row_lt(c0, c1))", input));
+}
+
 TEST_F(NullableRowViewTest, compareDictionaryNulls) {
   // The dictionary masks a 7 in rows 0 and 2. Row 3 exposes the same 7.
   auto child = BaseVector::wrapInDictionary(
