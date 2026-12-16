@@ -192,17 +192,32 @@ MapView<K, V>::Element is the type returned by dereferencing MapView<K, V>::Iter
 Note: iterator de-referencing and iterator pointer de-referencing result in temporaries. Hence those can be bound to
 const references or value variables but not normal references.
 
-Generic<T1> input types are implemented using GenericView that supports the following:
+Velox represents ``Generic<T1>`` inputs as ``GenericView``, which provides the following methods.
 
-- uint64_t **hash** () const : returns a hash of the value; used to define std::hash<GenericView>(); allows GenericView's to be stored in folly::F14 sets and maps as well as STL's sets and maps.
+- uint64_t **hash** () const : returns the hash used by ``std::hash<GenericView>``
 - bool **isNull** () const   : returns true if the value is NULL
-- bool **operator==** (const GenericView& other) const : equality comparison with another GenericView
-- std::optional<int64_t> **compare** (const GenericView& other, const CompareFlags flags) const : comparison with another GenericView
+- std::optional<int32_t> **compare** (const GenericView& other, const CompareFlags flags) const : compares two values using the supplied flags
 - TypeKind **kind** () const : returns TypeKind of the value
 - const TypePtr& **type** () const : returns Velox type of the value
 - std::string **toString** () const : returns string representation of the value for logging and debugging
 - template <typename ToType> typename VectorReader<ToType>::exec_in_t **castTo** () const : cast to concrete view type
 - template <typename ToType> std::optional<typename VectorReader<ToType>::exec_in_t> **tryCastTo** () const : best-effort attempt to cast to a concrete view type
+
+**Comparing views**
+
+``GenericView`` and ``RowView`` have no default equality or ordering operators.
+Call ``compare`` with explicit ``CompareFlags``. For Presto SQL equality, use
+``CompareFlags::equality(CompareFlags::NullHandlingMode::kNullAsIndeterminate)``.
+A result of zero means equal and a nonzero result means unequal. Handle
+``std::nullopt`` according to the function's contract. For example, ``eq``
+returns SQL NULL while ``contains`` raises a user error.
+
+For duplicate detection that treats nested nulls as equal, use
+``CompareFlags::equality(CompareFlags::NullHandlingMode::kNullAsValue)``.
+When using ``GenericView`` as a key in a Folly F14 or standard unordered
+container, supply an explicit equality predicate consistent with the hash.
+For example, ``array_union`` uses ``GenericViewEqualsNullAsValue``.
+Ordered containers require an explicit ordering comparator.
 
 **Temporaries lifetime C++**
 
