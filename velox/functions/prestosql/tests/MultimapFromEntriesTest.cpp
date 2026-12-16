@@ -27,9 +27,9 @@ TEST_F(MultimapFromEntriesTest, indeterminateKey) {
   const auto keys = makeArrayVectorFromJson<int64_t>({"[1,null]"});
   const auto entries = makeRowVector({keys, makeFlatVector<int64_t>({1})});
   const auto input = makeRowVector({makeArrayVector({0}, entries)});
-  VELOX_ASSERT_THROW(
+  VELOX_ASSERT_USER_THROW(
       evaluate("multimap_from_entries(c0)", input),
-      "map key cannot be indeterminate");
+      "map key cannot be indeterminate: {1, null}");
 }
 
 TEST_F(MultimapFromEntriesTest, complexKeys) {
