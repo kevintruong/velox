@@ -94,6 +94,15 @@ Map Functions
 
         SELECT map_from_entries(ARRAY[(1, 'x'), (2, 'y')]); -- {1 -> 'x', 2 -> 'y'}
 
+.. function:: map_key_exists(map(K,V), K) -> boolean
+
+    Returns true if any key equals the supplied key. If no key matches,
+    returns null when a comparison is indeterminate because of a nested null,
+    and false otherwise. Map values do not affect the result. ::
+
+        SELECT map_key_exists(MAP(ARRAY[ARRAY[1, 2]], ARRAY[3]), ARRAY[1, NULL]); -- NULL
+        SELECT map_key_exists(MAP(ARRAY[ARRAY[1, 2]], ARRAY[3]), ARRAY[4, NULL]); -- false
+
 .. function:: map_normalize(map(varchar,double)) -> map(varchar,double)
 
     Returns the map with the same keys but all non-null values scaled proportionally
@@ -295,7 +304,8 @@ Map Functions
 
 .. function:: multimap_from_entries(array(row(K,V))) -> map(K,array(V))
 
-    Returns a multimap created from the given array of entries. Each key can be associated with multiple values. ::
+    Groups values by key in input order. Entries and keys must be non-null,
+    and keys must not contain nested nulls. Values may be null. ::
 
         SELECT multimap_from_entries(ARRAY[(1, 'x'), (2, 'y'), (1, 'z')]); -- {1 -> ['x', 'z'], 2 -> ['y']}
 

@@ -24,11 +24,24 @@ template <typename TExec>
 struct MapKeyExists {
   VELOX_DEFINE_FUNCTION_TYPES(TExec);
 
-  void call(
+  bool call(
       bool& out,
       const arg_type<Map<Generic<T1>, Generic<T2>>>& inputMap,
       const arg_type<Generic<T1>>& key) {
-    out = (inputMap.find(key) != inputMap.end());
+    static constexpr auto kFlags = CompareFlags::equality(
+        CompareFlags::NullHandlingMode::kNullAsIndeterminate);
+    bool hasIndeterminate = false;
+    for (const auto& entry : inputMap) {
+      const auto result = entry.first.compare(key, kFlags);
+      if (!result.has_value()) {
+        hasIndeterminate = true;
+      } else if (result.value() == 0) {
+        out = true;
+        return true;
+      }
+    }
+    out = false;
+    return !hasIndeterminate;
   }
 };
 

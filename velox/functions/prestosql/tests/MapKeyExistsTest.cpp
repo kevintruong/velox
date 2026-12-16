@@ -23,6 +23,20 @@ namespace {
 
 class MapKeyExistsTest : public test::FunctionBaseTest {};
 
+TEST_F(MapKeyExistsTest, nestedNulls) {
+  const auto keys = makeArrayVectorFromJson<int64_t>(
+      {"[1,2]", "[1,2]", "[null,2]", "[1,2]", "[null,2]"});
+  const auto map = makeMapVector(
+      {0, 1, 2, 4}, keys, makeFlatVector<int64_t>({1, 2, 3, 4, 5}));
+  const auto probes = makeArrayVectorFromJson<int64_t>(
+      {"[null,2]", "[null,3]", "[1,2]", "[null,2]"});
+  const auto input = makeRowVector({map, probes});
+  const auto expected =
+      makeNullableFlatVector<bool>({std::nullopt, false, true, std::nullopt});
+  // An unknown comparison only determines the result if no key matches.
+  assertEqualVectors(expected, evaluate("map_key_exists(c0, c1)", input));
+}
+
 TEST_F(MapKeyExistsTest, general) {
   // numeric key
   auto data = makeRowVector({makeMapVectorFromJson<int64_t, int32_t>(
@@ -39,7 +53,7 @@ TEST_F(MapKeyExistsTest, general) {
   })});
 
   result = evaluate("map_key_exists(c0, 'bc')", data);
-  expected = makeFlatVector<bool>(true);
+  expected = makeFlatVector<bool>({true});
 
   assertEqualVectors(expected, result);
 }
@@ -52,9 +66,11 @@ TEST_F(MapKeyExistsTest, testFloats) {
 
   auto result = evaluate("map_key_exists(c0, cast('NaN' as REAL))", data);
   auto expected = makeFlatVector<bool>({true, true});
+  assertEqualVectors(expected, result);
 
   result = evaluate("map_key_exists(c0, cast('0' as REAL))", data);
-  expected = makeFlatVector<bool>({true, false});
+  expected = makeFlatVector<bool>({true, true});
+  assertEqualVectors(expected, result);
 
   result = evaluate("map_key_exists(c0, cast('-0' as REAL))", data);
   expected = makeFlatVector<bool>({true, true});
