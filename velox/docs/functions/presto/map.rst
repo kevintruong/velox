@@ -96,12 +96,13 @@ Map Functions
 
 .. function:: map_key_exists(map(K,V), K) -> boolean
 
-    Returns true if any key equals the supplied key. If no key matches,
-    returns null when a comparison is indeterminate because of a nested null,
-    and false otherwise. Map values do not affect the result. ::
+    Equivalent to ``contains(map_keys(map), key)``. Returns true on the first
+    matching key and false if no key matches. Throws if a key comparison
+    is indeterminate because of a nested null. Map values do not affect
+    the result. ::
 
-        SELECT map_key_exists(MAP(ARRAY[ARRAY[1, 2]], ARRAY[3]), ARRAY[1, NULL]); -- NULL
-        SELECT map_key_exists(MAP(ARRAY[ARRAY[1, 2]], ARRAY[3]), ARRAY[4, NULL]); -- false
+        SELECT map_key_exists(MAP(ARRAY[ARRAY[1, 2]], ARRAY[3]), ARRAY[1, NULL]); -- error
+        SELECT map_key_exists(MAP(ARRAY[ARRAY[1, 2]], ARRAY[3]), ARRAY[NULL, 3]); -- false
 
 .. function:: map_normalize(map(varchar,double)) -> map(varchar,double)
 

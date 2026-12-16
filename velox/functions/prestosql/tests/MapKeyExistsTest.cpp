@@ -24,17 +24,23 @@ namespace {
 class MapKeyExistsTest : public test::FunctionBaseTest {};
 
 TEST_F(MapKeyExistsTest, nestedNulls) {
+  // The last two maps exercise both scan orders with a nested null in a key.
   const auto keys = makeArrayVectorFromJson<int64_t>(
-      {"[1,2]", "[1,2]", "[null,2]", "[1,2]", "[null,2]"});
+      {"[1,2]", "[1,2]", "[1,2]", "[null,2]", "[1,2]", "[1,2]", "[null,2]"});
   const auto map = makeMapVector(
-      {0, 1, 2, 4}, keys, makeFlatVector<int64_t>({1, 2, 3, 4, 5}));
+      {0, 1, 2, 3, 3, 5}, keys, makeFlatVector<int64_t>({1, 2, 3, 4, 5, 6, 7}));
   const auto probes = makeArrayVectorFromJson<int64_t>(
-      {"[null,2]", "[null,3]", "[1,2]", "[null,2]"});
+      {"[1,null]", "[null,3]", "[1,2]", "[1,null]", "[1,2]", "[1,2]"});
   const auto input = makeRowVector({map, probes});
-  const auto expected =
-      makeNullableFlatVector<bool>({std::nullopt, false, true, std::nullopt});
-  // An unknown comparison only determines the result if no key matches.
-  assertEqualVectors(expected, evaluate("map_key_exists(c0, c1)", input));
+
+  VELOX_ASSERT_USER_THROW(
+      evaluate("map_key_exists(c0, c1)", input),
+      "contains does not support arrays with elements that contain null");
+
+  // A later field can prove inequality. An empty map needs no comparison.
+  const auto expected = makeNullableFlatVector<bool>(
+      {std::nullopt, false, true, false, std::nullopt, true});
+  assertEqualVectors(expected, evaluate("try(map_key_exists(c0, c1))", input));
 }
 
 TEST_F(MapKeyExistsTest, general) {
