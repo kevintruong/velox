@@ -20,6 +20,7 @@
 // random values in ascending order, 5% nulls, no payload, flat input in batches
 // of 1'024 rows, one thread, and the default prefix sort config. Every case
 // uses the default config.
+// sort_config_benchmark compares configs.
 //
 // The baseline sorts as many rows as fit half the L3 cache in prefix sort
 // entries, and so does every case that does not set its own size, so that
@@ -49,11 +50,27 @@
 // that picks single cases must keep their group's first case, or they show
 // relative to an unrelated case.
 
+#include <numeric>
+
+#include <fmt/ranges.h>
 #include <folly/Benchmark.h>
 #include <folly/init/Init.h>
+#include <folly/system/HardwareConcurrency.h>
 #include <gflags/gflags.h>
 
 #include "velox/exec/benchmarks/SortBenchmarkRunner.h"
+#include "velox/tpch/gen/TpchGen.h"
+
+DEFINE_int32(
+    sort_benchmark_threads,
+    0,
+    "Number of threads of the threads section. 0 means half the hardware "
+    "threads.");
+
+DEFINE_double(
+    sort_benchmark_tpch_scale_factor,
+    0.1,
+    "TPC-H scale factor of the lineitem section");
 
 namespace facebook::velox::exec::sort_benchmark {
 namespace {
@@ -79,6 +96,7 @@ void addKeyTypesSection() {
       {"varchar", VARCHAR()},
       {"varbinary", VARBINARY()},
       {"boolean", BOOLEAN()},
+      {"array-bigint", ARRAY(BIGINT())},
   };
   cases.reserve(types.size());
   for (const auto& [name, type] : types) {
@@ -193,6 +211,12 @@ void addPayloadSection() {
                 testCase.payloadTypes.assign(2, VARCHAR());
                 testCase.stringLength = 200;
                 testCase.variableStringLength = false;
+              }),
+          variant(
+              "array-bigint-10-elements",
+              [](auto& testCase) {
+                testCase.payloadTypes = {ARRAY(BIGINT())};
+                testCase.averageArraySize = 10;
               }),
       }});
 }
@@ -390,6 +414,308 @@ void addStringLengthSection() {
       "strings",
       {group});
 }
+
+// Section 11: vector encodings of keys and payload.
+void addEncodingSection() {
+  auto encoded = [](std::string name,
+                    SortInputEncoding encoding,
+                    SortEncodedColumns columns,
+                    auto&& change) {
+    return variant(std::move(name), [&](auto& testCase) {
+      testCase.encoding = encoding;
+      testCase.encodedColumns = columns;
+      change(testCase);
+    });
+  };
+  auto keys = [&](std::string name, SortInputEncoding encoding) {
+    return encoded(
+        std::move(name), encoding, SortEncodedColumns::kKeys, [](auto&) {});
+  };
+  auto twoKeys = [&](std::string name, bool flatten) {
+    return encoded(
+        std::move(name),
+        SortInputEncoding::kConstant,
+        SortEncodedColumns::kKeys,
+        [flatten](auto& testCase) {
+          testCase.keyTypes.assign(2, BIGINT());
+          testCase.sortOrders.assign(2, core::kAscNullsLast);
+          testCase.flattenEncoded = flatten;
+        });
+  };
+  auto payload = [&](std::string name, SortInputEncoding encoding) {
+    return encoded(
+        std::move(name),
+        encoding,
+        SortEncodedColumns::kPayload,
+        [](auto& testCase) { testCase.payloadTypes.assign(4, BIGINT()); });
+  };
+  addSection(
+      "11. Input encodings",
+      "encoding",
+      {
+          {
+              keys("key-flat", SortInputEncoding::kFlat),
+              keys("key-dictionary", SortInputEncoding::kDictionary),
+              encoded(
+                  "key-dictionary-adds-nulls",
+                  SortInputEncoding::kDictionaryWithNulls,
+                  SortEncodedColumns::kKeys,
+                  [](auto& testCase) { testCase.nullRatio = 0; }),
+          },
+          {
+              encoded(
+                  "key-dictionary-repeated-flattened",
+                  SortInputEncoding::kDictionaryRepeated,
+                  SortEncodedColumns::kKeys,
+                  [](auto& testCase) { testCase.flattenEncoded = true; }),
+              keys(
+                  "key-dictionary-repeated",
+                  SortInputEncoding::kDictionaryRepeated),
+          },
+          {
+              twoKeys("2-keys-constant-flattened", true),
+              twoKeys("2-keys-constant", false),
+          },
+          {
+              payload("4-bigint-payload-flat", SortInputEncoding::kFlat),
+              payload(
+                  "4-bigint-payload-dictionary",
+                  SortInputEncoding::kDictionary),
+              payload(
+                  "4-bigint-payload-constant", SortInputEncoding::kConstant),
+          },
+      });
+}
+
+// Section 12: input batch sizes.
+void addBatchingSection() {
+  auto batches = [](std::string name, vector_size_t batchSize) {
+    return variant(std::move(name), [&](auto& testCase) {
+      testCase.batchSize = batchSize;
+    });
+  };
+  addSection(
+      "12. Batching: rows per input batch",
+      "batching",
+      {{
+          batches("1K-rows", 1'024),
+          batches("128-rows", 128),
+          batches("16K-rows", 16'384),
+          batches("one-batch", std::numeric_limits<vector_size_t>::max()),
+      }});
+}
+
+// Section 13: edge-case values and non-ASCII strings.
+void addSpecialValuesSection() {
+  auto special = [](std::string name, TypePtr type, double ratio) {
+    return variant(std::move(name), [&](auto& testCase) {
+      testCase.keyTypes = {type};
+      testCase.specialValueRatio = ratio;
+    });
+  };
+  addSection(
+      "13. Edge-case values: NaN, infinities, zeros, 0x00/0xFF, UTF-8",
+      "special",
+      {
+          {
+              special("double", DOUBLE(), 0),
+              special("double-nan-inf-zero", DOUBLE(), 0.1),
+          },
+          {
+              special("real", REAL(), 0),
+              special("real-nan-inf-zero", REAL(), 0.1),
+          },
+          {
+              special("varchar", VARCHAR(), 0),
+              special("varchar-10%-0x00-0xff", VARCHAR(), 0.1),
+              variant(
+                  "varchar-utf8",
+                  [](auto& testCase) {
+                    testCase.keyTypes = {VARCHAR()};
+                    testCase.stringCharset = SortStringCharset::kUtf8;
+                  }),
+          },
+          {
+              special("timestamp", TIMESTAMP(), 0),
+              special("timestamp-50%-same-second", TIMESTAMP(), 0.5),
+          },
+      });
+}
+
+int32_t numBenchmarkThreads() {
+  if (FLAGS_sort_benchmark_threads > 0) {
+    return FLAGS_sort_benchmark_threads;
+  }
+  return std::max<int32_t>(
+      2, static_cast<int32_t>(folly::available_concurrency() / 2));
+}
+
+// Section 14: input in cache from the previous sort, or cold in memory.
+void addCacheStateSection() {
+  const auto& caches = cacheSizes();
+  std::vector<SortCaseGroup> groups;
+  for (const auto& [level, bytes] :
+       std::vector<std::pair<std::string, uint64_t>>{
+           {"L1/2", caches.l1 / 2},
+           {"L2/2", caches.l2 / 2},
+           {"L3/2", caches.l3 / 2}}) {
+    groups.push_back({
+        variant(
+            "warm-" + sizeName(level, bytes),
+            [&, workingSetBytes = bytes](auto& testCase) {
+              testCase.workingSetBytes = workingSetBytes;
+              testCase.numRows.reset();
+            }),
+        variant(
+            "cold-" + sizeName(level, bytes),
+            [&, workingSetBytes = bytes](auto& testCase) {
+              testCase.workingSetBytes = workingSetBytes;
+              testCase.numRows.reset();
+              testCase.coldInput = true;
+            }),
+    });
+  }
+  addSection(
+      "14. Cache state: input warm from the previous sort, or cold",
+      "cache",
+      groups);
+}
+
+// Section 15: one thread, or many threads each sorting its own input.
+void addThreadsSection() {
+  const auto& caches = cacheSizes();
+  const auto numThreads = numBenchmarkThreads();
+  std::vector<SortCaseGroup> groups;
+  for (const auto& [level, bytes] :
+       std::vector<std::pair<std::string, uint64_t>>{
+           {"L2/2", caches.l2 / 2}, {"L3/2", caches.l3 / 2}}) {
+    groups.push_back({
+        variant(
+            "1-thread-" + sizeName(level, bytes),
+            [&, workingSetBytes = bytes](auto& testCase) {
+              testCase.workingSetBytes = workingSetBytes;
+              testCase.numRows.reset();
+            }),
+        variant(
+            fmt::format(
+                "{}-threads-{}-each", numThreads, sizeName(level, bytes)),
+            [&, workingSetBytes = bytes](auto& testCase) {
+              testCase.workingSetBytes = workingSetBytes;
+              testCase.numRows.reset();
+              testCase.numThreads = numThreads;
+            }),
+    });
+  }
+  addSection(
+      fmt::format(
+          "15. Threads: {} sort at once; time/iter is per row of all threads",
+          numThreads),
+      "threads",
+      groups);
+}
+
+// Section 16: one sort, or many small sorts of the same rows.
+void addSmallSortsSection() {
+  SortCaseGroup group{baseline("one-sort")};
+  for (const vector_size_t rows : {16, 128, 1'024, 8'192}) {
+    group.push_back(variant(
+        fmt::format("sorts-of-{}-rows", rows),
+        [&](auto& testCase) { testCase.rowsPerSort = rows; }));
+  }
+  addSection("16. Many small sorts of the same rows", "small-sorts", {group});
+}
+
+// Builds TPC-H lineitem batches with 'keys' as the first columns.
+std::vector<RowVectorPtr> makeLineItemInput(
+    const std::vector<std::string>& keys,
+    const SortBenchmarkCase& testCase,
+    memory::MemoryPool* pool) {
+  // Column order: the keys, then the other columns in schema order.
+  const auto schema = tpch::getTableSchema(tpch::Table::TBL_LINEITEM);
+  std::vector<column_index_t> columns(schema->size());
+  std::iota(columns.begin(), columns.end(), 0);
+  auto next = columns.begin();
+  for (const auto& key : keys) {
+    const auto column =
+        std::find(next, columns.end(), schema->getChildIdx(key));
+    std::rotate(next, column, column + 1);
+    ++next;
+  }
+
+  // Generate 256 orders, about 1'000 lineitems, per batch.
+  constexpr size_t kOrdersPerBatch{256};
+  const auto scaleFactor = FLAGS_sort_benchmark_tpch_scale_factor;
+  const auto numOrders =
+      tpch::getRowCount(tpch::Table::TBL_ORDERS, scaleFactor);
+  std::vector<RowVectorPtr> batches;
+  for (size_t offset = 0; offset < numOrders; offset += kOrdersPerBatch) {
+    const auto lineItems =
+        tpch::genTpchLineItem(pool, kOrdersPerBatch, offset, scaleFactor);
+    std::vector<VectorPtr> children;
+    children.reserve(columns.size());
+    for (const auto column : columns) {
+      children.push_back(lineItems->childAt(column));
+    }
+    batches.push_back(
+        std::make_shared<RowVector>(
+            pool,
+            testCase.rowType(),
+            nullptr,
+            lineItems->size(),
+            std::move(children)));
+  }
+  return batches;
+}
+
+// Returns a case that sorts TPC-H lineitem on 'keys', with all other columns
+// as payload.
+SortBenchmarkCase lineItemCase(std::vector<std::string> keys) {
+  const auto schema = tpch::getTableSchema(tpch::Table::TBL_LINEITEM);
+  SortBenchmarkCase testCase;
+  testCase.name = fmt::format("lineitem-by-{}", fmt::join(keys, ","));
+  testCase.keyTypes.clear();
+  for (const auto& key : keys) {
+    testCase.keyTypes.push_back(schema->findChild(key));
+  }
+  for (const auto& name : schema->names()) {
+    if (std::find(keys.begin(), keys.end(), name) == keys.end()) {
+      testCase.payloadTypes.push_back(schema->findChild(name));
+    }
+  }
+  testCase.sortOrders.assign(keys.size(), core::kAscNullsLast);
+  testCase.customInput = [keys](const auto& self, auto* pool) {
+    return makeLineItemInput(keys, self, pool);
+  };
+  return testCase;
+}
+
+// Section 17: realistic tables, in the style of DuckDB's sorting benchmarks.
+void addReferenceSection() {
+  auto integers = [](std::string name, SortInputOrder order) {
+    return variant(std::move(name), [&](auto& testCase) {
+      testCase.numRows = 10'000'000;
+      testCase.nullRatio = 0;
+      testCase.order = order;
+    });
+  };
+  addSection(
+      fmt::format(
+          "17. Reference: 10M integers and TPC-H lineitem at scale factor {}",
+          FLAGS_sort_benchmark_tpch_scale_factor),
+      "reference",
+      {
+          {
+              integers("10M-bigint-random", SortInputOrder::kRandom),
+              integers("10M-bigint-sorted", SortInputOrder::kSorted),
+          },
+          {
+              lineItemCase({"l_shipdate"}),
+              lineItemCase({"l_comment"}),
+              lineItemCase({"l_returnflag", "l_linestatus", "l_shipdate"}),
+              lineItemCase({"l_orderkey", "l_linenumber"}),
+          },
+      });
+}
 } // namespace
 } // namespace facebook::velox::exec::sort_benchmark
 
@@ -402,7 +728,11 @@ int main(int argc, char** argv) {
   folly::Init init{&argc, &argv};
   initialize();
 
-  printSettings({});
+  printSettings({
+      fmt::format("Threads section: {} threads", numBenchmarkThreads()),
+      fmt::format(
+          "TPC-H scale factor: {}", FLAGS_sort_benchmark_tpch_scale_factor),
+  });
   addControlSection();
   addKeyTypesSection();
   addKeyMixesSection();
@@ -414,6 +744,13 @@ int main(int argc, char** argv) {
   addPresortednessSection();
   addFirstDifferenceSection();
   addStringLengthSection();
+  addEncodingSection();
+  addBatchingSection();
+  addSpecialValuesSection();
+  addCacheStateSection();
+  addThreadsSection();
+  addSmallSortsSection();
+  addReferenceSection();
   folly::runBenchmarks();
   releaseInputs();
   return 0;
