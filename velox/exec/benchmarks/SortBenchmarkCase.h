@@ -132,6 +132,9 @@ struct SortBenchmarkCase {
 
   SortStringCharset stringCharset{SortStringCharset::kAscii};
 
+  /// Average number of elements of ARRAY columns.
+  vector_size_t averageArraySize{4};
+
   /// Fraction of null values in each column.
   double nullRatio{0.05};
 
@@ -147,6 +150,25 @@ struct SortBenchmarkCase {
   vector_size_t batchSize{1'024};
 
   common::PrefixSortConfig prefixSortConfig;
+
+  /// Splits the input into independent sorts of this many rows, as with
+  /// window partitions or spill runs. Each sort gets one batch.
+  std::optional<vector_size_t> rowsPerSort;
+
+  /// Number of threads that each sort their own copy of the input at the
+  /// same time.
+  int32_t numThreads{1};
+
+  /// Cycles through copies of the input that together are larger than the L3
+  /// cache, so that each sort reads its input from memory.
+  bool coldInput{false};
+
+  /// Builds the input instead of the generator, for inputs such as TPC-H
+  /// tables. The batches must have the type of rowType().
+  std::function<std::vector<RowVectorPtr>(
+      const SortBenchmarkCase& testCase,
+      memory::MemoryPool* pool)>
+      customInput;
 
   int32_t numKeys() const {
     return static_cast<int32_t>(keyTypes.size());
@@ -173,8 +195,8 @@ struct SortBenchmarkCase {
   /// fits 'workingSetBytes'.
   vector_size_t resolveNumRows() const;
 
-  /// Builds the input as batches of 'batchSize' rows. A case always builds the
-  /// same input.
+  /// Builds the input as batches of 'batchSize' rows, or of 'rowsPerSort' rows
+  /// if set. A case always builds the same input.
   std::vector<RowVectorPtr> makeInput(memory::MemoryPool* pool) const;
 };
 } // namespace facebook::velox::exec
