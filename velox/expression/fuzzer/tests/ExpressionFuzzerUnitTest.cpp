@@ -19,6 +19,9 @@
 #include <set>
 
 #include "velox/core/Expressions.h"
+#include "velox/core/QueryCtx.h"
+#include "velox/expression/EvalCtx.h"
+#include "velox/expression/Expr.h"
 #include "velox/expression/fuzzer/ArgValuesGenerators.h"
 #include "velox/expression/fuzzer/ExpressionFuzzer.h"
 #include "velox/functions/prestosql/registration/RegistrationFunctions.h"
@@ -224,6 +227,117 @@ TEST_F(ExpressionFuzzerUnitTest, likePatternBudget) {
       EXPECT_GT(escapes.size(), 1);
     }
     EXPECT_EQ(dynamicArities.size(), limit == 0 ? 0 : 2);
+  }
+}
+
+TEST_F(ExpressionFuzzerUnitTest, likeConstants) {
+  LikeArgValuesGenerator generator(0);
+  const CallableSignature signature{
+      "like", {VARCHAR(), VARCHAR(), VARCHAR()}, false, BOOLEAN(), {}};
+  for (bool lambda : {false, true}) {
+    SCOPED_TRACE(lambda);
+    FuzzerGenerator rng(7824);
+    ExpressionFuzzerState state(rng, 1);
+    std::set<std::string> patterns;
+    bool nullPattern = false;
+    bool nullEscape = false;
+    bool invalidLength = false;
+    bool invalidUsage = false;
+    for (int i = 0; i < 100; ++i) {
+      std::vector<core::TypedExprPtr> args(3);
+      if (lambda) {
+        generator.constrainLambdaArguments(args, rng);
+      } else {
+        args = generator.generate(
+            signature, vectorfuzzer->getOptions(), rng, state);
+      }
+      auto pattern = core::TypedExprs::asConstant(args[1]);
+      auto escape = core::TypedExprs::asConstant(args[2]);
+      ASSERT_NE(pattern, nullptr);
+      ASSERT_NE(escape, nullptr);
+      nullPattern |= pattern->value().isNull();
+      nullEscape |= escape->value().isNull();
+      if (!pattern->value().isNull() && !escape->value().isNull()) {
+        const auto& p = pattern->value().value<TypeKind::VARCHAR>();
+        const auto& e = escape->value().value<TypeKind::VARCHAR>();
+        patterns.insert(p);
+        invalidLength |= e.size() != 1;
+        invalidUsage |= e == "!" && p == "a!";
+      }
+    }
+    EXPECT_TRUE(nullPattern);
+    EXPECT_TRUE(nullEscape);
+    EXPECT_TRUE(invalidLength);
+    EXPECT_TRUE(invalidUsage);
+    EXPECT_GT(patterns.size(), 10);
+  }
+}
+
+TEST_F(ExpressionFuzzerUnitTest, likeAcrossBatches) {
+  functions::prestosql::registerAllScalarFunctions();
+  constexpr int kLimit = 2;
+  LikeArgValuesGenerator generator(kLimit);
+  // This seed selects a regex pattern with two possible escape characters.
+  FuzzerGenerator rng(157);
+  ExpressionFuzzerState state(rng, 1);
+  auto options = vectorfuzzer->getOptions();
+  options.nullRatio = 0;
+  auto args = generator.generate(
+      {"like", {VARCHAR(), VARCHAR(), VARCHAR()}, false, BOOLEAN(), {}},
+      options,
+      rng,
+      state);
+  ASSERT_EQ(state.customInputGenerators_.size(), 2);
+  args[0] = std::make_shared<core::FieldAccessTypedExpr>(VARCHAR(), "s");
+  auto like = std::make_shared<core::CallTypedExpr>(BOOLEAN(), args, "like");
+  auto query = core::QueryCtx::create();
+  query->testingOverrideConfigUnsafe(
+      {{core::QueryConfig::kExprMaxCompiledRegexes, std::to_string(kLimit)},
+       {core::QueryConfig::kMinRowsForPeeling, "0"}});
+  core::ExecCtx ctx(pool.get(), query.get());
+  exec::ExprSet common({like}, &ctx);
+  exec::ExprSetSimplified simplified({like}, &ctx);
+
+  // Warm one key, then visit both keys in reverse dictionary order.
+  auto indices = allocateIndices(3, pool.get());
+  auto* raw = indices->asMutable<vector_size_t>();
+  raw[0] = 1;
+  raw[1] = 0;
+  raw[2] = 1;
+  auto& pattern = state.customInputGenerators_[0];
+  auto& escape = state.customInputGenerators_[1];
+  for (int batch = 0; batch < 2; ++batch) {
+    std::vector<variant> patterns{pattern->generate(), pattern->generate()};
+    std::vector<variant> escapes{escape->generate(), escape->generate()};
+    ASSERT_EQ(patterns[0], variant("a%b"));
+    ASSERT_EQ(patterns[1], variant("a%b"));
+    ASSERT_EQ(escapes[0], variant("#"));
+    ASSERT_EQ(escapes[1], variant(batch == 0 ? "#" : "!"));
+    std::vector<VectorPtr> columns{
+        BaseVector::createFromVariants(VARCHAR(), {"ab", "ac"}, pool.get()),
+        BaseVector::createFromVariants(VARCHAR(), patterns, pool.get()),
+        BaseVector::createFromVariants(VARCHAR(), escapes, pool.get())};
+    for (auto& column : columns) {
+      column = BaseVector::wrapInDictionary(nullptr, indices, 3, column);
+    }
+    auto input = std::make_shared<RowVector>(
+        pool.get(),
+        ROW({"s", "c0", "c1"}, {VARCHAR(), VARCHAR(), VARCHAR()}),
+        nullptr,
+        3,
+        columns);
+    auto flat = BaseVector::copy<RowVector>(*input);
+    exec::EvalCtx left(&ctx, &common, input.get());
+    exec::EvalCtx right(&ctx, &simplified, flat.get());
+    SelectivityVector rows(3);
+    std::vector<VectorPtr> actual, reference;
+    common.eval(0, 1, true, rows, left, actual);
+    simplified.eval(0, 1, true, rows, right, reference);
+    for (int row = 0; row < 3; ++row) {
+      EXPECT_TRUE(actual[0]->equalValueAt(reference[0].get(), row, row));
+      ASSERT_FALSE(actual[0]->isNullAt(row));
+      EXPECT_EQ(actual[0]->as<SimpleVector<bool>>()->valueAt(row), row == 1);
+    }
   }
 }
 

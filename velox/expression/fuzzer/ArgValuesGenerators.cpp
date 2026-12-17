@@ -822,10 +822,32 @@ const std::vector<variant> kLikeEscapes{"!", "#"};
 void setLikeConstants(
     std::vector<core::TypedExprPtr>& inputs,
     FuzzerGenerator& rng) {
-  const auto pick = [&](const std::vector<variant>& values) {
+  // Constant arguments bypass LikeGeneric's cache. Exercise arbitrary
+  // strings and invalid escapes here without expanding the dynamic domain.
+  const auto literal = [](variant value) {
     return std::make_shared<core::ConstantTypedExpr>(
-        VARCHAR(), values[rand<int>(rng, 0, values.size() - 1)]);
+        VARCHAR(), std::move(value));
   };
+  const auto pick = [&](const std::vector<variant>& values) {
+    switch (rand<int>(rng, 0, 5)) {
+      case 0:
+        return literal(variant::null(TypeKind::VARCHAR));
+      case 1:
+        return literal(
+            RandomInputGenerator<StringView>(
+                rand<uint32_t>(rng), VARCHAR(), 0.0)
+                .generate());
+      default:
+        return literal(values[rand<size_t>(rng, 0, values.size() - 1)]);
+    }
+  };
+  if (inputs.size() == 3 && coinToss(rng, 0.25)) {
+    // A dangling escape or a multi-character escape, with no nulls to
+    // short-circuit evaluation.
+    inputs[1] = literal("a!");
+    inputs[2] = literal(coinToss(rng, 0.5) ? "!" : "!!");
+    return;
+  }
   inputs[1] = pick(kLikePatterns);
   if (inputs.size() == 3) {
     inputs[2] = pick(kLikeEscapes);
@@ -870,7 +892,10 @@ std::vector<core::TypedExprPtr> LikeArgValuesGenerator::generate(
       ? std::min<uint64_t>(kLikeEscapes.size(), maxCompiledRegexes_)
       : 1;
   auto patterns = kLikePatterns;
-  std::shuffle(patterns.begin(), patterns.end(), rng);
+  // Use the same Boost distribution on all platforms for the shared RNG.
+  for (size_t i = patterns.size(); i > 1; --i) {
+    std::swap(patterns[i - 1], patterns[rand<size_t>(rng, 0, i - 1)]);
+  }
   patterns.resize(
       std::min<uint64_t>(patterns.size(), maxCompiledRegexes_ / numEscapes));
   inputs[1] = addColumn(patterns);
