@@ -18,6 +18,7 @@
 
 #include <set>
 
+#include "velox/common/base/tests/GTestUtils.h"
 #include "velox/core/Expressions.h"
 #include "velox/core/QueryCtx.h"
 #include "velox/expression/EvalCtx.h"
@@ -238,7 +239,10 @@ TEST_F(ExpressionFuzzerUnitTest, likeConstants) {
     SCOPED_TRACE(lambda);
     FuzzerGenerator rng(7824);
     ExpressionFuzzerState state(rng, 1);
-    std::set<std::string> patterns;
+    // The fixed examples have at most four pattern bytes and two escape
+    // bytes, including the invalid cases.
+    std::set<std::string> longPatterns;
+    std::set<std::string> longEscapes;
     bool nullPattern = false;
     bool nullEscape = false;
     bool invalidLength = false;
@@ -260,7 +264,12 @@ TEST_F(ExpressionFuzzerUnitTest, likeConstants) {
       if (!pattern->value().isNull() && !escape->value().isNull()) {
         const auto& p = pattern->value().value<TypeKind::VARCHAR>();
         const auto& e = escape->value().value<TypeKind::VARCHAR>();
-        patterns.insert(p);
+        if (p.size() > 4) {
+          longPatterns.insert(p);
+        }
+        if (e.size() > 2) {
+          longEscapes.insert(e);
+        }
         invalidLength |= e.size() != 1;
         invalidUsage |= e == "!" && p == "a!";
       }
@@ -269,7 +278,8 @@ TEST_F(ExpressionFuzzerUnitTest, likeConstants) {
     EXPECT_TRUE(nullEscape);
     EXPECT_TRUE(invalidLength);
     EXPECT_TRUE(invalidUsage);
-    EXPECT_GT(patterns.size(), 10);
+    EXPECT_GT(longPatterns.size(), 1);
+    EXPECT_GT(longEscapes.size(), 1);
   }
 }
 
@@ -306,13 +316,20 @@ TEST_F(ExpressionFuzzerUnitTest, likeAcrossBatches) {
   raw[2] = 1;
   auto& pattern = state.customInputGenerators_[0];
   auto& escape = state.customInputGenerators_[1];
-  for (int batch = 0; batch < 2; ++batch) {
+  for (int batch = 0; batch < 3; ++batch) {
+    SCOPED_TRACE(batch);
     std::vector<variant> patterns{pattern->generate(), pattern->generate()};
     std::vector<variant> escapes{escape->generate(), escape->generate()};
     ASSERT_EQ(patterns[0], variant("a%b"));
     ASSERT_EQ(patterns[1], variant("a%b"));
-    ASSERT_EQ(escapes[0], variant("#"));
-    ASSERT_EQ(escapes[1], variant(batch == 0 ? "#" : "!"));
+    if (batch < 2) {
+      ASSERT_EQ(escapes[0], variant("#"));
+      ASSERT_EQ(escapes[1], variant(batch == 0 ? "#" : "!"));
+    } else {
+      // Inject one new key outside the generated domain. It fits on its
+      // own and can only overflow if the previous keys were retained.
+      escapes = {"@", "@"};
+    }
     std::vector<VectorPtr> columns{
         BaseVector::createFromVariants(VARCHAR(), {"ab", "ac"}, pool.get()),
         BaseVector::createFromVariants(VARCHAR(), patterns, pool.get()),
@@ -331,7 +348,17 @@ TEST_F(ExpressionFuzzerUnitTest, likeAcrossBatches) {
     exec::EvalCtx right(&ctx, &simplified, flat.get());
     SelectivityVector rows(3);
     std::vector<VectorPtr> actual, reference;
+    if (batch == 2) {
+      VELOX_ASSERT_USER_THROW(
+          common.eval(0, 1, true, rows, left, actual),
+          "Max number of regex reached");
+      VELOX_ASSERT_USER_THROW(
+          simplified.eval(0, 1, true, rows, right, reference),
+          "Max number of regex reached");
+      continue;
+    }
     common.eval(0, 1, true, rows, left, actual);
+    ASSERT_EQ(actual[0]->encoding(), VectorEncoding::Simple::DICTIONARY);
     simplified.eval(0, 1, true, rows, right, reference);
     for (int row = 0; row < 3; ++row) {
       EXPECT_TRUE(actual[0]->equalValueAt(reference[0].get(), row, row));
