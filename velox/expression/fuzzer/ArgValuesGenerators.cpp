@@ -16,6 +16,7 @@
 
 #include "velox/expression/fuzzer/ArgValuesGenerators.h"
 
+#include <algorithm>
 #include <cmath>
 
 #include "velox/common/fuzzer/ConstrainedGenerators.h"
@@ -780,6 +781,105 @@ std::vector<core::TypedExprPtr> LevenshteinArgValuesGenerator::generate(
     inputExpressions.emplace_back(column(2));
   }
   return inputExpressions;
+}
+
+namespace {
+
+// Keep null generation independent of the size of the pattern or escape set.
+class LikeInputGenerator final : public SetConstrainedGenerator {
+ public:
+  LikeInputGenerator(
+      size_t seed,
+      const std::vector<variant>& values,
+      double nullRatio)
+      : SetConstrainedGenerator(seed, VARCHAR(), values) {
+    nullRatio_ = nullRatio;
+  }
+
+  variant generate() override {
+    if (coinToss(rng_, nullRatio_)) {
+      return variant::null(TypeKind::VARCHAR);
+    }
+    return SetConstrainedGenerator::generate();
+  }
+};
+
+// Include both optimized patterns and patterns that need the regex cache.
+// Escaped wildcards are valid with either escape character.
+const std::vector<variant> kLikePatterns{
+    "",
+    "%",
+    "_",
+    "abc",
+    "a%",
+    "%é%",
+    "a%b",
+    "a_b",
+    "a!%b",
+    "a#_b"};
+const std::vector<variant> kLikeEscapes{"!", "#"};
+
+void setLikeConstants(
+    std::vector<core::TypedExprPtr>& inputs,
+    FuzzerGenerator& rng) {
+  const auto pick = [&](const std::vector<variant>& values) {
+    return std::make_shared<core::ConstantTypedExpr>(
+        VARCHAR(), values[rand<int>(rng, 0, values.size() - 1)]);
+  };
+  inputs[1] = pick(kLikePatterns);
+  if (inputs.size() == 3) {
+    inputs[2] = pick(kLikeEscapes);
+  }
+}
+
+} // namespace
+
+void LikeArgValuesGenerator::constrainLambdaArguments(
+    std::vector<core::TypedExprPtr>& inputs,
+    FuzzerGenerator& rng) const {
+  setLikeConstants(inputs, rng);
+}
+
+std::vector<core::TypedExprPtr> LikeArgValuesGenerator::generate(
+    const CallableSignature& signature,
+    const VectorFuzzer::Options& options,
+    FuzzerGenerator& rng,
+    ExpressionFuzzerState& state) {
+  const auto arity = signature.args.size();
+  VELOX_CHECK(arity == 2 || arity == 3);
+  // Leave the subject to ExpressionFuzzer, including nested expressions.
+  std::vector<core::TypedExprPtr> inputs(arity);
+  if (maxCompiledRegexes_ == 0 || coinToss(rng, 0.5)) {
+    setLikeConstants(inputs, rng);
+    return inputs;
+  }
+
+  const auto addColumn = [&](const std::vector<variant>& values) {
+    auto name = fmt::format("c{}", state.inputRowTypes_.size());
+    state.inputRowNames_.push_back(name);
+    state.inputRowTypes_.push_back(VARCHAR());
+    state.customInputGenerators_.push_back(
+        std::make_shared<LikeInputGenerator>(
+            rand<uint32_t>(rng), values, options.nullRatio));
+    return std::make_shared<core::FieldAccessTypedExpr>(VARCHAR(), name);
+  };
+
+  // LikeGeneric caches (pattern, escape) across batches. Bound the Cartesian
+  // product once per call so peeling cannot change which rows hit the limit.
+  const auto numEscapes = arity == 3
+      ? std::min<uint64_t>(kLikeEscapes.size(), maxCompiledRegexes_)
+      : 1;
+  auto patterns = kLikePatterns;
+  std::shuffle(patterns.begin(), patterns.end(), rng);
+  patterns.resize(
+      std::min<uint64_t>(patterns.size(), maxCompiledRegexes_ / numEscapes));
+  inputs[1] = addColumn(patterns);
+  if (arity == 3) {
+    auto escapes = kLikeEscapes;
+    escapes.resize(numEscapes);
+    inputs[2] = addColumn(escapes);
+  }
+  return inputs;
 }
 
 } // namespace facebook::velox::fuzzer

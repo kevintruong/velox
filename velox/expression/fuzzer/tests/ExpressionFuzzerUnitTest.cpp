@@ -16,6 +16,10 @@
 
 #include <gtest/gtest.h>
 
+#include <set>
+
+#include "velox/core/Expressions.h"
+#include "velox/expression/fuzzer/ArgValuesGenerators.h"
 #include "velox/expression/fuzzer/ExpressionFuzzer.h"
 #include "velox/functions/prestosql/registration/RegistrationFunctions.h"
 #include "velox/functions/prestosql/types/QDigestRegistration.h"
@@ -24,6 +28,7 @@
 #include "velox/functions/prestosql/types/SetDigestType.h"
 #include "velox/functions/prestosql/types/TDigestRegistration.h"
 #include "velox/functions/prestosql/types/TDigestType.h"
+#include "velox/vector/DecodedVector.h"
 
 namespace facebook::velox::fuzzer::test {
 class ExpressionFuzzerUnitTest : public testing::Test {
@@ -145,6 +150,114 @@ TEST_F(ExpressionFuzzerUnitTest, reproduceExpressionWithSeed) {
   for (auto i = 0; i < 10; ++i) {
     VELOX_CHECK_EQ(firstGeneration[i], secondGeneration[i]);
   }
+}
+
+TEST_F(ExpressionFuzzerUnitTest, likePatternBudget) {
+  functions::prestosql::registerAllScalarFunctions();
+  auto options = vectorfuzzer->getOptions();
+  options.nullRatio = 0.2;
+  vectorfuzzer->setOptions(options);
+  vectorfuzzer->reSeed(7824);
+  for (const auto limit : {0, 1, 2, 3, 100}) {
+    SCOPED_TRACE(limit);
+    ExpressionFuzzer fuzzer{
+        {{"like", getFunctionSignatures("like")}},
+        7824,
+        vectorfuzzer,
+        std::nullopt,
+        {},
+        {{"like", std::make_shared<LikeArgValuesGenerator>(limit)}}};
+    std::set<size_t> dynamicArities;
+    bool sawLiteral = false;
+    bool sawNull = false;
+    bool sawMultipleKeys = false;
+    std::set<std::string> escapes;
+    for (int i = 0; i < 50; ++i) {
+      auto data = fuzzer.fuzzExpressions(ROW({BOOLEAN()}));
+      const auto& args = data.expressions[0]->inputs();
+      ASSERT_TRUE(args.size() == 2 || args.size() == 3);
+      if (args[1]->isConstantKind()) {
+        sawLiteral = true;
+        if (args.size() == 3) {
+          EXPECT_TRUE(args[2]->isConstantKind());
+        }
+        continue;
+      }
+
+      // LikeGeneric retains (pattern, escape) keys across input batches.
+      ASSERT_GT(limit, 0);
+      dynamicArities.insert(args.size());
+      std::set<std::pair<std::string, std::string>> keys;
+      for (int batch = 0; batch < 2; ++batch) {
+        auto input = vectorfuzzer->fuzzInputRow(
+            data.inputType, data.customInputGenerators);
+        const auto column = [&](size_t index) {
+          auto field = core::TypedExprs::asFieldAccess(args[index]);
+          VELOX_CHECK_NOT_NULL(field);
+          return input->childAt(field->name());
+        };
+        DecodedVector pattern(*column(1));
+        std::optional<DecodedVector> escape;
+        if (args.size() == 3) {
+          escape.emplace(*column(2));
+        }
+        for (int row = 0; row < input->size(); ++row) {
+          if (pattern.isNullAt(row) || (escape && escape->isNullAt(row))) {
+            sawNull = true;
+            continue;
+          }
+          auto value = escape ? escape->valueAt<StringView>(row).str() : "";
+          if (escape) {
+            ASSERT_EQ(value.size(), 1);
+            escapes.insert(value);
+          }
+          keys.emplace(pattern.valueAt<StringView>(row).str(), value);
+        }
+      }
+      ASSERT_LE(keys.size(), limit);
+      sawMultipleKeys |= keys.size() > 1;
+    }
+    EXPECT_TRUE(sawLiteral);
+    EXPECT_EQ(sawNull, limit > 0);
+    EXPECT_EQ(sawMultipleKeys, limit > 1);
+    if (limit > 1) {
+      EXPECT_GT(escapes.size(), 1);
+    }
+    EXPECT_EQ(dynamicArities.size(), limit == 0 ? 0 : 2);
+  }
+}
+
+TEST_F(ExpressionFuzzerUnitTest, likeInMapFilter) {
+  functions::prestosql::registerAllScalarFunctions();
+  // Force the lambda from #7824. Its arguments come from map entries and
+  // cannot be bounded by a top-level input column generator.
+  auto signature = exec::FunctionSignatureBuilder()
+                       .returnType("map(varchar,varchar)")
+                       .argumentType("map(varchar,varchar)")
+                       .argumentType("function(varchar,varchar,boolean)")
+                       .build();
+  ExpressionFuzzer::Options options;
+  options.enableComplexTypes = true;
+  options.maxLevelOfNesting = 1;
+  ExpressionFuzzer fuzzer{
+      {{"map_filter", {signature.get()}},
+       {"like", getFunctionSignatures("like")}},
+      7824,
+      vectorfuzzer,
+      options,
+      {},
+      {{"like", std::make_shared<LikeArgValuesGenerator>(2)}}};
+  auto data = fuzzer.fuzzExpressions(ROW({MAP(VARCHAR(), VARCHAR())}));
+  const auto& args = data.expressions[0]->inputs();
+  ASSERT_EQ(args.size(), 2);
+  auto lambda = core::TypedExprs::asLambda(args[1]);
+  ASSERT_NE(lambda, nullptr);
+  auto body =
+      std::dynamic_pointer_cast<const core::CallTypedExpr>(lambda->body());
+  ASSERT_NE(body, nullptr);
+  ASSERT_EQ(body->name(), "like");
+  EXPECT_TRUE(body->inputs()[0]->isFieldAccessKind());
+  EXPECT_TRUE(body->inputs()[1]->isConstantKind());
 }
 
 TEST_F(ExpressionFuzzerUnitTest, exprBank) {
