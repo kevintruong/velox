@@ -81,6 +81,13 @@ class SharedDictionaryWriter {
     /// type. Required for external dictionaries, and for file dictionaries when
     /// useExternalAlphabet is set.
     std::shared_ptr<const ExternalDictionaryResolver> resolver;
+
+    /// Compresses the stored alphabet. Unset leaves it uncompressed, which
+    /// costs the whole alphabet at full size: the per-chunk alphabets a shared
+    /// one replaces are compressed, so an uncompressed alphabet can outweigh
+    /// every copy it removed. Setting it narrows alphabet encoding to the
+    /// encodings whose views decompress.
+    std::optional<CompressionOptions> alphabetCompressionOptions;
   };
 
   virtual ~SharedDictionaryWriter() = default;
@@ -236,7 +243,8 @@ class TypedSharedDictionaryWriter final : public SharedDictionaryWriter {
         alphabet,
         options_.alphabetEncodings,
         buffer,
-        alphabetEncodingOptions());
+        alphabetEncodingOptions(),
+        options_.alphabetCompressionOptions);
     // TODO: Populate bounds from the encoded shared dictionary alphabet.
     return Chunk{
         .rowCount = rowCount,
@@ -267,7 +275,7 @@ class TypedSharedDictionaryWriter final : public SharedDictionaryWriter {
           "{} shared dictionary {} cannot encode an empty value stream.",
           writer_->options_.scope,
           writer_->options_.dictionaryId);
-      return selectValues(values, statistics, options, std::nullopt);
+      return selectValues(values, statistics, std::nullopt, options);
     }
 
     EncodingSelectionResult selectNullable(
@@ -281,17 +289,17 @@ class TypedSharedDictionaryWriter final : public SharedDictionaryWriter {
           "{} shared dictionary {} cannot encode an empty value stream.",
           writer_->options_.scope,
           writer_->options_.dictionaryId);
-      return selectValues(values, statistics, options, notNulls);
+      return selectValues(values, statistics, notNulls, options);
     }
 
    private:
     EncodingSelectionResult selectValues(
         std::span<const physicalType> values,
         const Statistics<physicalType>& statistics,
-        const Encoding::Options& options,
-        std::optional<std::span<const bool>> notNulls) {
+        std::optional<std::span<const bool>> notNulls,
+        const Encoding::Options& options) {
       if (notNulls.has_value() && values.empty()) {
-        return selectNonSharedEncoding(values, statistics, options, notNulls);
+        return selectNonSharedEncoding(values, statistics, notNulls, options);
       }
 
       const std::span<const T> logicalValues{
@@ -303,18 +311,18 @@ class TypedSharedDictionaryWriter final : public SharedDictionaryWriter {
       }
       if (writer_->useDictionary_.has_value()) {
         if (!writer_->useDictionary_.value()) {
-          return selectNonSharedEncoding(values, statistics, options, notNulls);
+          return selectNonSharedEncoding(values, statistics, notNulls, options);
         }
         return selectDictionary(logicalValues);
       }
 
       // Decide against the regular value encoding, not the nullable wrapper.
       const auto nonSharedSelection =
-          selectNonSharedEncoding(values, statistics, options);
+          selectNonSharedEncoding(values, statistics, std::nullopt, options);
       if (nonSharedSelection.encodingType != EncodingType::Dictionary) {
         writer_->abandonStripeDictionary();
         if (notNulls.has_value()) {
-          return selectNonSharedEncoding(values, statistics, options, notNulls);
+          return selectNonSharedEncoding(values, statistics, notNulls, options);
         }
         return nonSharedSelection;
       }
@@ -324,8 +332,8 @@ class TypedSharedDictionaryWriter final : public SharedDictionaryWriter {
     EncodingSelectionResult selectNonSharedEncoding(
         std::span<const physicalType> values,
         const Statistics<physicalType>& statistics,
-        const Encoding::Options& options,
-        std::optional<std::span<const bool>> notNulls = std::nullopt) {
+        std::optional<std::span<const bool>> notNulls,
+        const Encoding::Options& options) {
       auto policy =
           writer_->createNonSharedEncodingPolicy(TypeTraits<T>::dataType);
       nonSharedEncodingPolicy_ =

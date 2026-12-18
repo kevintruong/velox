@@ -15,8 +15,11 @@ add_library(
   nimble_velox_selective
   ChunkedDecoder.cpp
   ColumnReader.cpp
+  CustomColumnDecoder.cpp
+  EncodedStreamReader.cpp
   FlatMapColumnReader.cpp
   FlatMapKeyNode.cpp
+  HybridFlatMapColumnReader.cpp
   IntegerColumnReader.cpp
   IntegerColumnReader_processFilter_DropValues.cpp
   IntegerColumnReader_processFilter_ExtractToReader.cpp
@@ -43,11 +46,14 @@ add_library(
   NimbleData.h
   NimbleReaderFuzzerStats.h
   IntegerColumnReader.h
+  HybridFlatMapColumnReader.h
   FloatingPointColumnReader.h
   FlatMapKeyNode.h
   FlatMapColumnReader.h
+  CustomColumnDecoder.h
   ColumnReader.h
   ColumnLoader.h
+  EncodedStreamReader.h
   ChunkedDecoder.h
   ByteColumnReader.h
 )
@@ -58,6 +64,7 @@ target_link_libraries(
   nimble_batch_reader
   nimble_writer
   nimble_velox_common
+  nimble_velox_hybrid_flat_map
 )
 
 if(NIMBLE_BUILD_TESTING)
