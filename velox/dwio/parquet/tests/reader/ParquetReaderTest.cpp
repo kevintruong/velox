@@ -76,8 +76,9 @@ class ParquetReaderTest : public ParquetTestBase {
   ParquetReader makeUnsignedReader(
       const std::string& data,
       const RowTypePtr& projection,
+      std::shared_ptr<common::ScanSpec> scanSpec,
       bool allowNarrowing = false) {
-    auto readerOptions = makeDefaultReaderOptions();
+    auto readerOptions = makeDefaultReaderOptions(std::move(scanSpec));
     readerOptions.setFileSchema(projection);
     auto parquetOptions = std::make_shared<ParquetReaderOptions>();
     parquetOptions->setAllowInt32Narrowing(allowNarrowing);
@@ -1280,7 +1281,7 @@ TEST_F(ParquetReaderTest, unsignedSmallIntegerStatisticsOnWidening) {
     const auto data = writeUnsignedValue(annotation, value);
 
     const auto wideType = ROW({"key"}, {BIGINT()});
-    auto reader = makeUnsignedReader(data, wideType);
+    auto reader = makeUnsignedReader(data, wideType, makeScanSpec(wideType));
     ASSERT_EQ(reader.fileMetaData().numRowGroups(), 1);
     const auto& column =
         static_cast<const ParquetTypeWithId&>(*reader.typeWithId()->childAt(0));
@@ -1319,12 +1320,11 @@ TEST_F(ParquetReaderTest, unsignedSmallIntegerStatisticsOnWidening) {
          {FilterPtr(std::make_shared<BigintRange>(value, value, false)),
           FilterPtr(bloom)}) {
       SCOPED_TRACE(filter->kindName());
-      auto filterReader = makeUnsignedReader(data, wideType);
       auto scanSpec = makeScanSpec(wideType);
       scanSpec->childByName("key")->setFilter(filter);
+      auto filterReader = makeUnsignedReader(data, wideType, scanSpec);
       EXPECT_TRUE(common::testFilters(*scanSpec, filterReader));
       auto options = makeRowReaderOpts(wideType);
-      options.setScanSpec(scanSpec);
       auto rowReader = filterReader.createRowReader(options);
       assertReadWithReaderAndExpected(
           wideType, *rowReader, expected, *leafPool_);
@@ -1334,7 +1334,9 @@ TEST_F(ParquetReaderTest, unsignedSmallIntegerStatisticsOnWidening) {
       EXPECT_EQ(runtimeStats.processedStrides, 1);
     }
 
-    auto narrowReader = makeUnsignedReader(data, ROW({"key"}, {narrowType}));
+    const auto narrowSchema = ROW({"key"}, {narrowType});
+    auto narrowReader =
+        makeUnsignedReader(data, narrowSchema, makeScanSpec(narrowSchema));
     auto narrowStats = narrowReader.columnStatistics(
         narrowReader.typeWithId()->childAt(0)->id());
     auto* narrowIntegers =
@@ -1361,8 +1363,14 @@ TEST_F(ParquetReaderTest, unsignedSmallIntegerStatisticsOnSignedProjection) {
     SCOPED_TRACE(annotation);
     constexpr int32_t kValue = 7;
     const auto projection = ROW({"key"}, {type});
+    auto scanSpec = makeScanSpec(projection);
+    scanSpec->childByName("key")->setFilter(
+        std::make_shared<BigintRange>(kValue + 1, kValue + 1, false));
     auto reader = makeUnsignedReader(
-        writeUnsignedValue(annotation, kValue), projection, allowNarrowing);
+        writeUnsignedValue(annotation, kValue),
+        projection,
+        scanSpec,
+        allowNarrowing);
     const auto& column =
         static_cast<const ParquetTypeWithId&>(*reader.typeWithId()->childAt(0));
     ASSERT_TRUE(column.logicalType_.has_value());
@@ -1385,13 +1393,9 @@ TEST_F(ParquetReaderTest, unsignedSmallIntegerStatisticsOnSignedProjection) {
       EXPECT_EQ(integers->getMaximum(), kValue);
     }
 
-    auto scanSpec = makeScanSpec(projection);
-    scanSpec->childByName("key")->setFilter(
-        std::make_shared<BigintRange>(kValue + 1, kValue + 1, false));
     EXPECT_FALSE(common::testFilters(*scanSpec, reader));
 
     auto options = makeRowReaderOpts(projection);
-    options.setScanSpec(scanSpec);
     auto rowReader = reader.createRowReader(options);
     VectorPtr output = BaseVector::create(projection, 0, leafPool_.get());
     EXPECT_EQ(rowReader->next(1, output), 0);
