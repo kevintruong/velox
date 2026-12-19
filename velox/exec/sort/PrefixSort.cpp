@@ -15,107 +15,14 @@
  */
 #include "velox/exec/sort/PrefixSort.h"
 
+#include "velox/exec/sort/KeyNormalizer.h"
+#include "velox/exec/sort/RowSorter.h"
+
 using namespace facebook::velox::exec::prefixsort;
 
 namespace facebook::velox::exec {
 
 namespace {
-
-// For alignment, 8 is faster than 4.
-// If the alignment is changed from 8 to 4, you need to change bitswap64
-// to bitswap32.
-static constexpr int32_t kAlignment = 8;
-
-template <typename T>
-FOLLY_ALWAYS_INLINE void encodeRowColumn(
-    const PrefixSortLayout& prefixSortLayout,
-    column_index_t index,
-    const RowColumn& rowColumn,
-    char* row,
-    char* prefixBuffer) {
-  std::optional<T> value;
-  if (!prefixSortLayout.normalizedKeyHasNullByte[index] ||
-      !RowContainer::isNullAt(row, rowColumn)) {
-    value = *(reinterpret_cast<T*>(row + rowColumn.offset()));
-  } else {
-    value = std::nullopt;
-  }
-  prefixSortLayout.encoders[index].encode(
-      value,
-      prefixBuffer + prefixSortLayout.prefixOffsets[index],
-      prefixSortLayout.encodeSizes[index],
-      prefixSortLayout.normalizedKeyHasNullByte[index]);
-}
-
-FOLLY_ALWAYS_INLINE void extractRowColumnToPrefix(
-    TypeKind typeKind,
-    const PrefixSortLayout& prefixSortLayout,
-    uint32_t index,
-    const RowColumn& rowColumn,
-    char* row,
-    char* prefixBuffer) {
-  switch (typeKind) {
-    case TypeKind::SMALLINT: {
-      encodeRowColumn<int16_t>(
-          prefixSortLayout, index, rowColumn, row, prefixBuffer);
-      return;
-    }
-    case TypeKind::INTEGER: {
-      encodeRowColumn<int32_t>(
-          prefixSortLayout, index, rowColumn, row, prefixBuffer);
-      return;
-    }
-    case TypeKind::BIGINT: {
-      encodeRowColumn<int64_t>(
-          prefixSortLayout, index, rowColumn, row, prefixBuffer);
-      return;
-    }
-    case TypeKind::REAL: {
-      encodeRowColumn<float>(
-          prefixSortLayout, index, rowColumn, row, prefixBuffer);
-      return;
-    }
-    case TypeKind::DOUBLE: {
-      encodeRowColumn<double>(
-          prefixSortLayout, index, rowColumn, row, prefixBuffer);
-      return;
-    }
-    case TypeKind::TIMESTAMP: {
-      encodeRowColumn<Timestamp>(
-          prefixSortLayout, index, rowColumn, row, prefixBuffer);
-      return;
-    }
-    case TypeKind::HUGEINT: {
-      encodeRowColumn<int128_t>(
-          prefixSortLayout, index, rowColumn, row, prefixBuffer);
-      return;
-    }
-    case TypeKind::VARCHAR:
-      [[fallthrough]];
-    case TypeKind::VARBINARY: {
-      encodeRowColumn<StringView>(
-          prefixSortLayout, index, rowColumn, row, prefixBuffer);
-      return;
-    }
-    default:
-      VELOX_UNSUPPORTED(
-          "prefix-sort does not support type kind: {}",
-          TypeKindName::toName(typeKind));
-  }
-}
-
-FOLLY_ALWAYS_INLINE int32_t alignmentPadding(int32_t size, int32_t alignment) {
-  const auto extra = size % alignment;
-  return extra == 0 ? 0 : alignment - extra;
-}
-
-FOLLY_ALWAYS_INLINE void bitsSwapByWord(uint64_t* address, int32_t bytes) {
-  while (bytes != 0) {
-    *address = __builtin_bswap64(*address);
-    ++address;
-    bytes -= kAlignment;
-  }
-}
 
 FOLLY_ALWAYS_INLINE int
 compareByWord(uint64_t* left, uint64_t* right, int32_t bytes) {
@@ -123,7 +30,7 @@ compareByWord(uint64_t* left, uint64_t* right, int32_t bytes) {
     if (*left == *right) {
       ++left;
       ++right;
-      bytes -= kAlignment;
+      bytes -= NormalizedKeyLayout::kAlignment;
       continue;
     }
     if (*left > *right) {
@@ -137,115 +44,6 @@ compareByWord(uint64_t* left, uint64_t* right, int32_t bytes) {
 
 } // namespace
 
-// static.
-PrefixSortLayout PrefixSortLayout::generate(
-    const std::vector<TypePtr>& types,
-    const std::vector<bool>& columnHasNulls,
-    const std::vector<CompareFlags>& compareFlags,
-    uint32_t maxNormalizedKeySize,
-    uint32_t maxStringPrefixLength,
-    const std::vector<std::optional<uint32_t>>& maxStringLengths) {
-  const uint32_t numKeys = types.size();
-  std::vector<bool> normalizedKeyHasNullByte;
-  normalizedKeyHasNullByte.reserve(numKeys);
-  std::vector<uint32_t> prefixOffsets;
-  prefixOffsets.reserve(numKeys);
-  std::vector<uint32_t> encodeSizes;
-  encodeSizes.reserve(numKeys);
-  std::vector<PrefixSortEncoder> encoders;
-  encoders.reserve(numKeys);
-
-  // Calculate encoders and prefix-offsets, and stop the loop if a key that
-  // cannot be normalized is encountered or only partial data of a key is
-  // normalized.
-  uint32_t normalizedKeySize{0};
-  uint32_t numNormalizedKeys{0};
-
-  bool lastPrefixKeyPartial{false};
-  for (auto i = 0; i < numKeys; ++i) {
-    const std::optional<uint32_t> encodedSize = PrefixSortEncoder::encodedSize(
-        types[i]->kind(),
-        maxStringLengths[i].has_value()
-            ? std::min(maxStringLengths[i].value(), maxStringPrefixLength)
-            : maxStringPrefixLength,
-        columnHasNulls[i]);
-    if (!encodedSize.has_value() ||
-        normalizedKeySize + encodedSize.value() > maxNormalizedKeySize) {
-      break;
-    }
-    prefixOffsets.push_back(normalizedKeySize);
-    encoders.push_back({compareFlags[i].ascending, compareFlags[i].nullsFirst});
-    encodeSizes.push_back(encodedSize.value());
-    normalizedKeyHasNullByte.push_back(columnHasNulls[i]);
-    normalizedKeySize += encodedSize.value();
-    ++numNormalizedKeys;
-    if ((types[i]->kind() == TypeKind::VARCHAR ||
-         types[i]->kind() == TypeKind::VARBINARY) &&
-        (!maxStringLengths[i].has_value() ||
-         maxStringPrefixLength < maxStringLengths[i].value())) {
-      lastPrefixKeyPartial = true;
-      break;
-    }
-  }
-
-  const auto numPaddingBytes = alignmentPadding(normalizedKeySize, kAlignment);
-  normalizedKeySize += numPaddingBytes;
-
-  return PrefixSortLayout{
-      normalizedKeySize + sizeof(char*),
-      normalizedKeySize,
-      numNormalizedKeys,
-      numKeys,
-      compareFlags,
-      numNormalizedKeys != 0,
-      numNormalizedKeys < numKeys,
-      /*nonPrefixSortStartIndex=*/
-      lastPrefixKeyPartial ? numNormalizedKeys - 1 : numNormalizedKeys,
-      std::move(normalizedKeyHasNullByte),
-      std::move(prefixOffsets),
-      std::move(encodeSizes),
-      std::move(encoders),
-      numPaddingBytes};
-}
-
-// static.
-void PrefixSortLayout::optimizeSortKeysOrder(
-    const RowTypePtr& rowType,
-    std::vector<IdentityProjection>& keyColumnProjections) {
-  std::vector<std::optional<uint32_t>> encodedKeySizes(
-      rowType->size(), std::nullopt);
-  for (const auto& projection : keyColumnProjections) {
-    // Set maxStringPrefixLength to UINT_MAX - 1 to ensure VARCHAR columns are
-    // placed after all other supported types and before un-supported types.
-    encodedKeySizes[projection.inputChannel] = PrefixSortEncoder::encodedSize(
-        rowType->childAt(projection.inputChannel)->kind(), UINT_MAX - 1, true);
-  }
-
-  std::sort(
-      keyColumnProjections.begin(),
-      keyColumnProjections.end(),
-      [&](const IdentityProjection& lhs, const IdentityProjection& rhs) {
-        const auto& lhsEncodedSize = encodedKeySizes[lhs.inputChannel];
-        const auto& rhsEncodedSize = encodedKeySizes[rhs.inputChannel];
-        if (lhsEncodedSize.has_value() && !rhsEncodedSize.has_value()) {
-          return true;
-        }
-        if (!lhsEncodedSize.has_value() && rhsEncodedSize.has_value()) {
-          return false;
-        }
-        if (lhsEncodedSize.has_value() && rhsEncodedSize.has_value()) {
-          if (lhsEncodedSize.value() < rhsEncodedSize.value()) {
-            return true;
-          }
-          if (lhsEncodedSize.value() > rhsEncodedSize.value()) {
-            return false;
-          }
-        }
-        // Tie breaks with the original key column order.
-        return lhs.outputChannel < rhs.outputChannel;
-      });
-}
-
 FOLLY_ALWAYS_INLINE int PrefixSort::compareAllNormalizedKeys(
     char* left,
     char* right) {
@@ -253,7 +51,9 @@ FOLLY_ALWAYS_INLINE int PrefixSort::compareAllNormalizedKeys(
       (uint64_t*)left, (uint64_t*)right, sortLayout_.normalizedBufferSize);
 }
 
-int PrefixSort::comparePartNormalizedKeys(char* left, char* right) {
+FOLLY_ALWAYS_INLINE int PrefixSort::comparePartNormalizedKeys(
+    char* left,
+    char* right) {
   int result = compareAllNormalizedKeys(left, right);
   if (result != 0) {
     return result;
@@ -262,8 +62,7 @@ int PrefixSort::comparePartNormalizedKeys(char* left, char* right) {
   // If prefixes are equal, compare the remaining sort keys with rowContainer.
   char* leftRow = getRowAddrFromPrefixBuffer(left);
   char* rightRow = getRowAddrFromPrefixBuffer(right);
-  for (auto i = sortLayout_.nonPrefixSortStartIndex; i < sortLayout_.numKeys;
-       ++i) {
+  for (auto i = sortLayout_.firstTieBreakKey; i < sortLayout_.numKeys; ++i) {
     result = rowContainer_->compare(
         leftRow, rightRow, i, sortLayout_.compareFlags[i]);
     if (result != 0) {
@@ -275,37 +74,27 @@ int PrefixSort::comparePartNormalizedKeys(char* left, char* right) {
 
 PrefixSort::PrefixSort(
     const RowContainer* rowContainer,
-    const PrefixSortLayout& sortLayout,
+    const NormalizedKeyLayout& sortLayout,
     memory::MemoryPool* pool)
-    : rowContainer_(rowContainer), sortLayout_(sortLayout), pool_(pool) {}
+    : rowContainer_(rowContainer), sortLayout_(sortLayout), pool_(pool) {
+  VELOX_CHECK(
+      sortLayout_.hasNormalizedKeys,
+      "The prefix sort layout must normalize at least one key");
+}
 
-void PrefixSort::extractRowAndEncodePrefixKeys(char* row, char* prefixBuffer) {
-  for (auto i = 0; i < sortLayout_.numNormalizedKeys; ++i) {
-    extractRowColumnToPrefix(
-        rowContainer_->keyTypes()[i]->kind(),
-        sortLayout_,
-        i,
-        rowContainer_->columnAt(i),
-        row,
-        prefixBuffer);
-  }
-
-  simd::memset(
-      prefixBuffer + sortLayout_.normalizedBufferSize -
-          sortLayout_.numPaddingBytes,
-      0,
-      sortLayout_.numPaddingBytes);
-
-  // When comparing in std::memcmp, each byte is compared. If it is changed to
-  // compare every 8 bytes, the number of comparisons will be reduced and the
-  // performance will be improved.
-  // Use uint64_t compare to implement the above-mentioned comparison of every 8
-  // bytes, assuming the system is little-endian, need to reverse bytes for
-  // every 8 bytes.
-  bitsSwapByWord((uint64_t*)prefixBuffer, sortLayout_.normalizedBufferSize);
-
-  // Set row address.
-  getRowAddrFromPrefixBuffer(prefixBuffer) = row;
+// static.
+void PrefixSort::sort(
+    const RowContainer* rowContainer,
+    const std::vector<CompareFlags>& compareFlags,
+    const velox::common::PrefixSortConfig& config,
+    memory::MemoryPool* pool,
+    std::span<char*> rows,
+    const folly::CancellationToken& cancellationToken) {
+  RowSorter(
+      rowContainer,
+      {.compareFlags = compareFlags, .prefixSortConfig = config},
+      pool)
+      .sort(rows, cancellationToken);
 }
 
 // static.
@@ -314,68 +103,11 @@ uint64_t PrefixSort::maxRequiredBytes(
     const std::vector<CompareFlags>& compareFlags,
     const velox::common::PrefixSortConfig& config,
     memory::MemoryPool* pool) {
-  if (rowContainer->numRows() < config.minNumRows) {
-    return 0;
-  }
-  const auto sortLayout =
-      generateSortLayout(rowContainer, compareFlags, config);
-  if (!sortLayout.hasNormalizedKeys) {
-    return 0;
-  }
-
-  const PrefixSort prefixSort(rowContainer, sortLayout, pool);
-  return prefixSort.maxRequiredBytes();
-}
-
-namespace {
-// Checks cancellation once every kCancellationCheckRowInterval comparisons.
-class CancellationChecker {
- public:
-  static constexpr uint32_t kCancellationCheckRowInterval{1 << 16};
-
-  explicit CancellationChecker(const folly::CancellationToken& token)
-      : token_{token} {}
-
-  FOLLY_ALWAYS_INLINE void tick() {
-    if (FOLLY_UNLIKELY(--countdown_ == 0)) {
-      countdown_ = kCancellationCheckRowInterval;
-      if (FOLLY_UNLIKELY(token_.isCancellationRequested())) {
-        VELOX_USER_FAIL("Task cancelled");
-      }
-    }
-  }
-
- private:
-  const folly::CancellationToken& token_;
-  uint32_t countdown_{kCancellationCheckRowInterval};
-};
-} // namespace
-
-// static
-void PrefixSort::stdSort(
-    std::span<char*> rows,
-    const RowContainer* rowContainer,
-    const std::vector<CompareFlags>& compareFlags,
-    const folly::CancellationToken& cancellationToken) {
-  const auto less = [&](const char* leftRow, const char* rightRow) {
-    for (auto i = 0; i < compareFlags.size(); ++i) {
-      if (auto result =
-              rowContainer->compare(leftRow, rightRow, i, compareFlags[i])) {
-        return result < 0;
-      }
-    }
-    return false;
-  };
-  if (!cancellationToken.canBeCancelled()) {
-    std::sort(rows.begin(), rows.end(), less);
-    return;
-  }
-  CancellationChecker cancellationChecker{cancellationToken};
-  std::sort(
-      rows.begin(), rows.end(), [&](const char* leftRow, const char* rightRow) {
-        cancellationChecker.tick();
-        return less(leftRow, rightRow);
-      });
+  return RowSorter(
+             rowContainer,
+             {.compareFlags = compareFlags, .prefixSortConfig = config},
+             pool)
+      .maxRequiredBytes();
 }
 
 uint64_t PrefixSort::maxRequiredBytes() const {
@@ -390,9 +122,15 @@ uint64_t PrefixSort::maxRequiredBytes() const {
       2 * pool_->alignment();
 }
 
-void PrefixSort::sortInternal(
+void PrefixSort::sort(
     std::span<char*> rows,
     const folly::CancellationToken& cancellationToken) {
+  // Fewer than two rows are in order, and no buffer can be allocated for no
+  // rows.
+  if (rows.size() < 2) {
+    return;
+  }
+
   const auto numRows = rows.size();
   const auto entrySize = sortLayout_.entrySize;
   memory::ContiguousAllocation prefixBufferAlloc;
@@ -404,19 +142,25 @@ void PrefixSort::sortInternal(
   }
   char* prefixBuffer = prefixBufferAlloc.data<char>();
   const auto checkCancellation = [&](size_t row) {
-    static constexpr size_t kCancellationCheckRowInterval{1 << 16};
     if (cancellationToken.canBeCancelled() &&
-        row % kCancellationCheckRowInterval == 0 &&
+        row % detail::CancellationChecker::kCheckInterval == 0 &&
         FOLLY_UNLIKELY(cancellationToken.isCancellationRequested())) {
       VELOX_USER_FAIL("Task cancelled");
     }
   };
 
-  // Extracts rows, and stores the serialized normalized keys plus the row
-  // address (in row container) to prefix sort buffer.
-  for (auto i = 0; i < rows.size(); ++i) {
-    checkCancellation(i);
-    extractRowAndEncodePrefixKeys(rows[i], prefixBuffer + entrySize * i);
+  // Write the normalized keys and the row pointer of each row into its entry,
+  // checking for cancellation between chunks of rows.
+  const KeyNormalizer normalizer(sortLayout_);
+  for (size_t start = 0; start < numRows;
+       start += detail::CancellationChecker::kCheckInterval) {
+    checkCancellation(start);
+    const auto numChunkRows = std::min<size_t>(
+        detail::CancellationChecker::kCheckInterval, numRows - start);
+    normalizer.normalizeRows(
+        *rowContainer_,
+        rows.subspan(start, numChunkRows),
+        prefixBuffer + start * entrySize);
   }
 
   // Sort rows with the normalized prefix keys.
@@ -436,7 +180,7 @@ void PrefixSort::sortInternal(
         sortRunner.quickSort(prefixBufferStart, prefixBufferEnd, compare);
         return;
       }
-      CancellationChecker cancellationChecker{cancellationToken};
+      detail::CancellationChecker cancellationChecker{cancellationToken};
       sortRunner.quickSort(
           prefixBufferStart, prefixBufferEnd, [&](char* lhs, char* rhs) {
             cancellationChecker.tick();
@@ -444,7 +188,7 @@ void PrefixSort::sortInternal(
           });
     };
     if (sortLayout_.hasNonNormalizedKey ||
-        sortLayout_.nonPrefixSortStartIndex < sortLayout_.numNormalizedKeys) {
+        sortLayout_.firstTieBreakKey < sortLayout_.numNormalizedKeys) {
       quickSort([&](char* lhs, char* rhs) {
         return comparePartNormalizedKeys(lhs, rhs);
       });
