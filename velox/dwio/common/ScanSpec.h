@@ -69,17 +69,35 @@ class ScanSpec {
 
   explicit ScanSpec(const std::string& name) : fieldName_(name) {}
 
+  /// Creates a root ScanSpec that projects every field of the type.
+  static std::shared_ptr<ScanSpec> allFieldsRoot(const Type& type);
+
   /// Filter to apply. If 'this' corresponds to a struct/list/map, this
   /// can only be isNull or isNotNull, other filtering is given by
   /// 'children'.
   const common::Filter* filter() const {
+    return advisoryBloomBypassed_ ? nullptr : filterForMetadata();
+  }
+
+  /// The advisory row gate has no effect on metadata pruning.
+  const common::Filter* filterForMetadata() const {
     return filterDisabled_ ? nullptr : filter_.get();
+  }
+
+  bool advisoryBloomBypassed() const {
+    return advisoryBloomBypassed_;
+  }
+
+  /// Call resetCachedValues() on the root after changing the row gate.
+  void setAdvisoryBloomBypassed(bool bypassed) {
+    advisoryBloomBypassed_ = bypassed;
   }
 
   /// Sets 'filter_'. May be used at initialization or when adding a
   /// pushed down filter, e.g. top k cutoff.
   void setFilter(std::shared_ptr<Filter> filter) {
     filter_ = std::move(filter);
+    advisoryBloomBypassed_ = false;
   }
 
   /// Enables or disables the filters of 'this' and its descendants in the
@@ -555,6 +573,7 @@ class ScanSpec {
   // Hides 'filter_' and 'metadataFilters_' from the readers; owned by
   // setFilterEnabled() and setDeltaUpdate().
   bool filterDisabled_ = false;
+  bool advisoryBloomBypassed_ = false;
   dwio::common::DeltaColumnUpdater* deltaUpdate_ = nullptr;
 
   // Filters that will be only used for row group filtering based on metadata.

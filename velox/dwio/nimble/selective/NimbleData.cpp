@@ -34,9 +34,9 @@ void NimbleData::loadLazyInputStreams() {
 namespace {
 
 // Returns the descriptor of the stream that holds the nulls of a column of
-// 'type': the nulls stream of a row or flat map, or the lengths or offsets
-// stream of the other kinds. Returns nullptr for the kinds that decode their
-// nulls with their values.
+// 'type': the nulls stream of a row, flat map or Hybrid FlatMap, or the lengths
+// or offsets stream of the other kinds. Returns nullptr for the kinds that
+// decode their nulls with their values.
 const StreamDescriptor* nullsDescriptor(const Type& type) {
   switch (type.kind()) {
     case Kind::Scalar:
@@ -59,6 +59,8 @@ const StreamDescriptor* nullsDescriptor(const Type& type) {
       return &type.asSlidingWindowArray().offsetsDescriptor();
     case Kind::FlatMap:
       return &type.asFlatMap().nullsDescriptor();
+    case Kind::HybridFlatMap:
+      return &type.asHybridFlatMap().nullsDescriptor();
     default:
       NIMBLE_UNSUPPORTED("{}", toString(type.kind()));
   }
@@ -197,10 +199,10 @@ const uint64_t* NimbleData::readSkippedNulls(velox::vector_size_t numValues) {
 
 ChunkedDecoder NimbleData::makeScalarDecoder() {
   const auto streamId = nimbleType_->asScalar().scalarDescriptor().offset();
-  auto input = streams_->enqueue(static_cast<int>(streamId), lazyColumnIo_);
+  auto input = streams_->enqueue(streamId, lazyColumnIo_);
   return ChunkedDecoder(
       std::move(input),
-      streams_->streamIndex(static_cast<int>(streamId)),
+      streams_->streamIndex(streamId),
       /*decodeValuesWithNulls=*/false,
       encodingFactory_,
       pool_,
@@ -238,16 +240,17 @@ std::unique_ptr<ChunkedDecoder> NimbleData::makeNullsDecoder() {
     return nullptr;
   }
 
-  // Rows and flat maps decode only their nulls. The other kinds decode their
-  // lengths or offsets with their nulls.
+  // Rows, flat maps and Hybrid FlatMaps decode only their nulls. The other
+  // kinds decode their lengths or offsets with their nulls.
   const auto kind = nimbleType_->kind();
   return makeDecoder(
       *nullsDescriptor_,
-      /*decodeValuesWithNulls=*/kind != Kind::Row && kind != Kind::FlatMap);
+      /*decodeValuesWithNulls=*/kind != Kind::Row && kind != Kind::FlatMap &&
+          kind != Kind::HybridFlatMap);
 }
 
 bool NimbleData::rebindDecoder(ChunkedDecoder& decoder, uint32_t streamId) {
-  auto input = streams_->enqueue(static_cast<int>(streamId), lazyColumnIo_);
+  auto input = streams_->enqueue(streamId, lazyColumnIo_);
 
   // The current stripe has no data in the stream, for example the elements
   // stream of an array column whose arrays in that stripe are all empty.
@@ -256,7 +259,7 @@ bool NimbleData::rebindDecoder(ChunkedDecoder& decoder, uint32_t streamId) {
   }
   decoder.rebindStream(
       std::move(input),
-      streams_->streamIndex(static_cast<int>(streamId)),
+      streams_->streamIndex(streamId),
       streams_->dictionaryAlphabetLoader(streamId));
   return true;
 }
@@ -265,10 +268,10 @@ ChunkedDecoder NimbleData::makeMicrosDecoder() {
   VELOX_CHECK(nimbleType_->isTimestampMicroNano());
   const auto streamId =
       nimbleType_->asTimestampMicroNano().microsDescriptor().offset();
-  auto input = streams_->enqueue(static_cast<int>(streamId), lazyColumnIo_);
+  auto input = streams_->enqueue(streamId, lazyColumnIo_);
   return ChunkedDecoder(
       std::move(input),
-      streams_->streamIndex(static_cast<int>(streamId)),
+      streams_->streamIndex(streamId),
       /*decodeValuesWithNulls=*/false,
       encodingFactory_,
       pool_,
@@ -282,10 +285,10 @@ ChunkedDecoder NimbleData::makeNanosDecoder() {
   VELOX_CHECK(nimbleType_->isTimestampMicroNano());
   const auto streamId =
       nimbleType_->asTimestampMicroNano().nanosDescriptor().offset();
-  auto input = streams_->enqueue(static_cast<int>(streamId), lazyColumnIo_);
+  auto input = streams_->enqueue(streamId, lazyColumnIo_);
   return ChunkedDecoder(
       std::move(input),
-      streams_->streamIndex(static_cast<int>(streamId)),
+      streams_->streamIndex(streamId),
       /*decodeValuesWithNulls=*/false,
       encodingFactory_,
       pool_,
@@ -321,6 +324,12 @@ std::unique_ptr<ChunkedDecoder> NimbleData::makeLengthDecoder() {
   NIMBLE_UNREACHABLE(
       "Kind has no lengths stream apart from its nulls stream: {}",
       nimbleType_->kind());
+}
+
+std::unique_ptr<ChunkedDecoder> NimbleData::makeMetadataDecoder(
+    const StreamDescriptor& descriptor) {
+  NIMBLE_CHECK(nimbleType_->isHybridFlatMap());
+  return makeDecoder(descriptor, /*decodeValuesWithNulls=*/false);
 }
 
 std::unique_ptr<ChunkedDecoder> NimbleData::makeDecoder(

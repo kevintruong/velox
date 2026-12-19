@@ -430,6 +430,11 @@ class Filter : public velox::ISerializable {
   between(std::string min, std::string max, bool nullAllowed = false);
   static std::unique_ptr<BytesRange>
   betweenExclusive(std::string min, std::string max, bool nullAllowed = false);
+  /// Accepts values in [min, max).
+  static std::unique_ptr<BytesRange> betweenUpperExclusive(
+      std::string min,
+      std::string max,
+      bool nullAllowed = false);
   static std::unique_ptr<NegatedBytesRange>
   notBetween(std::string min, std::string max, bool nullAllowed = false);
   static std::unique_ptr<NegatedBytesRange> notBetweenExclusive(
@@ -1556,6 +1561,9 @@ class BigintValuesUsingBloomFilter final : public Filter {
   }
 
   bool testInt64Range(int64_t min, int64_t max, bool hasNull) const final {
+    if (min == max) {
+      return (hasNull && testNull()) || testInt64(min);
+    }
     return !exact_ || exact_->testInt64Range(min, max, hasNull);
   }
 
@@ -1579,6 +1587,11 @@ class BigintValuesUsingBloomFilter final : public Filter {
 
   int64_t blocksByteSize() const {
     return blocks_.size() * sizeof(SplitBlockBloomFilter::Block);
+  }
+
+  /// Whether the Bloom filter also enforces a mandatory exact predicate.
+  bool hasExactFilter() const {
+    return exact_ != nullptr;
   }
 
  private:

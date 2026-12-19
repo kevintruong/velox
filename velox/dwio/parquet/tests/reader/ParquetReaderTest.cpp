@@ -212,18 +212,13 @@ TEST_F(ParquetReaderTest, parquetFieldIdColumnMapping) {
 
   ParquetWriterOptions writerOptions;
   writerOptions.parquetFieldIds = {
-      ParquetFieldId{10, {}},
-      ParquetFieldId{20, {}},
-      ParquetFieldId{30, {}},
-      ParquetFieldId{
-          40,
-          {ParquetFieldId{
-              41, {ParquetFieldId{42, {}}, ParquetFieldId{43, {}}}}}},
-      ParquetFieldId{
+      FieldId{10, {}},
+      FieldId{20, {}},
+      FieldId{30, {}},
+      FieldId{40, {FieldId{41, {FieldId{42, {}}, FieldId{43, {}}}}}},
+      FieldId{
           50,
-          {ParquetFieldId{51, {}},
-           ParquetFieldId{
-               52, {ParquetFieldId{53, {}}, ParquetFieldId{54, {}}}}}},
+          {FieldId{51, {}}, FieldId{52, {FieldId{53, {}}, FieldId{54, {}}}}}},
   };
   auto* sink = write(data, writerOptions);
 
@@ -241,17 +236,12 @@ TEST_F(ParquetReaderTest, parquetFieldIdColumnMapping) {
   readerOptions.setFileSchema(outputType);
   readerOptions.setColumnMappingMode(ColumnMappingMode::kParquetFieldId);
   readerOptions.setFieldIds({
-      ParquetFieldId{20, {}},
-      ParquetFieldId{
-          40,
-          {ParquetFieldId{
-              41, {ParquetFieldId{43, {}}, ParquetFieldId{42, {}}}}}},
-      ParquetFieldId{
+      FieldId{20, {}},
+      FieldId{40, {FieldId{41, {FieldId{43, {}}, FieldId{42, {}}}}}},
+      FieldId{
           50,
-          {ParquetFieldId{51, {}},
-           ParquetFieldId{
-               52, {ParquetFieldId{54, {}}, ParquetFieldId{53, {}}}}}},
-      ParquetFieldId{10, {}},
+          {FieldId{51, {}}, FieldId{52, {FieldId{54, {}}, FieldId{53, {}}}}}},
+      FieldId{10, {}},
   });
 
   auto readerBundle =
@@ -296,11 +286,8 @@ TEST_F(ParquetReaderTest, parquetFieldIdColumnMapping) {
   projectedReaderOptions.setColumnMappingMode(
       ColumnMappingMode::kParquetFieldId);
   projectedReaderOptions.setFieldIds({
-      ParquetFieldId{40, {ParquetFieldId{41, {ParquetFieldId{43, {}}}}}},
-      ParquetFieldId{
-          50,
-          {ParquetFieldId{51, {}},
-           ParquetFieldId{52, {ParquetFieldId{54, {}}}}}},
+      FieldId{40, {FieldId{41, {FieldId{43, {}}}}}},
+      FieldId{50, {FieldId{51, {}}, FieldId{52, {FieldId{54, {}}}}}},
   });
 
   auto projectedReaderBundle = readerBuilder(*sink, projectedOutputType)
@@ -343,8 +330,7 @@ TEST_F(ParquetReaderTest, parquetFieldIdInsertedColumnNotNullFilled) {
       {makeFlatVector<int32_t>({1, 2}),
        makeFlatVector<std::string>({"x", "y"})});
   ParquetWriterOptions writerOptions;
-  writerOptions.parquetFieldIds = {
-      ParquetFieldId{1, {}}, ParquetFieldId{2, {}}};
+  writerOptions.parquetFieldIds = {FieldId{1, {}}, FieldId{2, {}}};
   auto* sink = write(data, writerOptions);
 
   // Read back with output schema [z(fid=3), a(fid=1), b(fid=2)].
@@ -355,8 +341,7 @@ TEST_F(ParquetReaderTest, parquetFieldIdInsertedColumnNotNullFilled) {
   auto readerOptions = makeDefaultReaderOptions(makeScanSpec(outputType));
   readerOptions.setFileSchema(outputType);
   readerOptions.setColumnMappingMode(ColumnMappingMode::kParquetFieldId);
-  readerOptions.setFieldIds(
-      {ParquetFieldId{3, {}}, ParquetFieldId{1, {}}, ParquetFieldId{2, {}}});
+  readerOptions.setFieldIds({FieldId{3, {}}, FieldId{1, {}}, FieldId{2, {}}});
 
   auto readerBundle =
       readerBuilder(*sink, outputType).options(readerOptions).build();
@@ -396,6 +381,70 @@ TEST_F(ParquetReaderTest, nestedNameColumnMapping) {
                {std::nullopt, std::nullopt, std::nullopt})}));
   assertReadWithReaderAndExpected(
       outputType, *readerBundle.rowReader, expected, *leafPool_);
+}
+
+// A subfield missing in the middle of a file struct reads as null, and the
+// subfields after it bind by name. In position mode, a file schema first
+// renames the file subfields by position.
+TEST_F(ParquetReaderTest, nestedFieldMissingInMiddle) {
+  auto data = makeNamedRowVector(
+      "nested",
+      makeRowVector(
+          {"a", "c"},
+          {makeFlatVector<int32_t>({1, 2, 3}),
+           makeFlatVector<int32_t>({10, 20, 30})}));
+  auto* sink = write(data);
+
+  const auto outputType = ROW("nested", ROW({"a", "b", "c"}, INTEGER()));
+  const auto byName = makeNamedRowVector(
+      "nested",
+      makeRowVector(
+          {"a", "b", "c"},
+          {makeFlatVector<int32_t>({1, 2, 3}),
+           makeNullableFlatVector<int32_t>(
+               {std::nullopt, std::nullopt, std::nullopt}),
+           makeFlatVector<int32_t>({10, 20, 30})}));
+  const auto byPosition = makeNamedRowVector(
+      "nested",
+      makeRowVector(
+          {"a", "b", "c"},
+          {makeFlatVector<int32_t>({1, 2, 3}),
+           makeFlatVector<int32_t>({10, 20, 30}),
+           makeNullableFlatVector<int32_t>(
+               {std::nullopt, std::nullopt, std::nullopt})}));
+
+  struct TestParam {
+    ColumnMappingMode mappingMode;
+    // Names the file subfields take by position, or null to keep the file
+    // names.
+    RowTypePtr fileSchema;
+    RowVectorPtr expected;
+
+    std::string debugString() const {
+      return fmt::format(
+          "mappingMode {}, fileSchema {}",
+          mappingMode,
+          fileSchema == nullptr ? "null" : fileSchema->toString());
+    }
+  };
+  const std::vector<TestParam> testSettings = {
+      {ColumnMappingMode::kPosition, nullptr, byName},
+      {ColumnMappingMode::kPosition,
+       ROW("nested", ROW({"a", "c", "b"}, INTEGER())),
+       byName},
+      {ColumnMappingMode::kPosition, outputType, byPosition},
+      {ColumnMappingMode::kName, outputType, byName},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    auto readerOptions = makeDefaultReaderOptions(makeScanSpec(outputType));
+    readerOptions.setFileSchema(testData.fileSchema);
+    readerOptions.setColumnMappingMode(testData.mappingMode);
+    auto readerBundle =
+        readerBuilder(*sink, outputType).options(readerOptions).build();
+    assertReadWithReaderAndExpected(
+        outputType, *readerBundle.rowReader, testData.expected, *leafPool_);
+  }
 }
 
 TEST_F(ParquetReaderTest, parseEmptyNestedList) {
@@ -884,7 +933,7 @@ TEST_F(ParquetReaderTest, parseArrayOfRowWithParquetFieldIdMapping) {
   auto buildReader = [this](
                          const std::string& filePath,
                          const RowTypePtr& outputType,
-                         std::vector<ParquetFieldId> fieldIds) {
+                         std::vector<FieldId> fieldIds) {
     auto readerOptions = makeDefaultReaderOptions(makeScanSpec(outputType));
     readerOptions.setFileSchema(outputType);
     readerOptions.setColumnMappingMode(ColumnMappingMode::kParquetFieldId);
@@ -911,14 +960,14 @@ TEST_F(ParquetReaderTest, parseArrayOfRowWithParquetFieldIdMapping) {
         filePath,
         outputType,
         {
-            ParquetFieldId{
+            FieldId{
                 1,
-                {ParquetFieldId{
+                {FieldId{
                     2,
                     {
-                        ParquetFieldId{4, {}},
-                        ParquetFieldId{99, {}},
-                        ParquetFieldId{3, {}},
+                        FieldId{4, {}},
+                        FieldId{99, {}},
+                        FieldId{3, {}},
                     }}}},
         });
 
@@ -961,7 +1010,7 @@ TEST_F(ParquetReaderTest, parseArrayOfRowWithParquetFieldIdMapping) {
         filePath,
         outputType,
         {
-            ParquetFieldId{1, {ParquetFieldId{2, {ParquetFieldId{3, {}}}}}},
+            FieldId{1, {FieldId{2, {FieldId{3, {}}}}}},
         });
     EXPECT_EQ(
         readerBundle.reader->rowType()->toString(), outputType->toString());
@@ -3535,6 +3584,136 @@ TEST_F(ParquetReaderTest, timestampRowGroupPruning) {
   ASSERT_EQ(reader->fileMetaData().numRowGroups(), 2);
   assertReadWithReaderAndFilters(
       *reader, rowType, *scanSpec, std::move(filters), expected);
+}
+
+TEST_F(ParquetReaderTest, bloomFilterPrunesSingletonRowGroups) {
+  auto filter = std::make_unique<BigintValuesUsingBloomFilter>(1, false);
+  filter->insert(0);
+  std::vector<int64_t> misses;
+  for (int64_t key : {1, 2, 3, 4, 5, 6}) {
+    if (!filter->testInt64(key)) {
+      misses.push_back(key);
+    }
+  }
+  ASSERT_GE(misses.size(), 2);
+
+  const auto singletonMiss = makeNamedRowVector(
+      "key", makeFlatVector<int64_t>({misses[0], misses[0], misses[0]}));
+  const auto widerMiss = makeNamedRowVector(
+      "key", makeFlatVector<int64_t>({misses[0], misses[1], misses[0]}));
+  const auto singletonHit =
+      makeNamedRowVector("key", makeFlatVector<int64_t>({0, 0, 0}));
+
+  dwio::common::WriterOptions writerOptions;
+  writerOptions.memoryPool = rootPool_.get();
+  writerOptions.flushPolicyFactory = []() {
+    return std::make_unique<parquet::LambdaFlushPolicy>(
+        /*rowsInRowGroup=*/3,
+        /*bytesInRowGroup=*/1'024 * 1'024,
+        []() { return false; });
+  };
+  auto* sink = write(
+      {singletonMiss, widerMiss, singletonHit},
+      writerOptions,
+      ParquetWriterOptions{});
+  const auto rowType = singletonHit->rowType();
+  auto scanSpec = makeScanSpec(rowType);
+  scanSpec->childByName("key")->setFilter(std::move(filter));
+  auto readerOptions = makeDefaultReaderOptions(scanSpec);
+  auto reader = createReaderInMemory(*sink, readerOptions);
+  ASSERT_EQ(reader->fileMetaData().numRowGroups(), 3);
+
+  auto options = makeRowReaderOpts(rowType);
+  auto rowReader = reader->createRowReader(options);
+  assertReadWithReaderAndExpected(
+      rowType, *rowReader, singletonHit, *leafPool_);
+
+  dwio::common::RuntimeStats stats;
+  rowReader->updateRuntimeStats(stats);
+  EXPECT_EQ(stats.skippedStrides, 1);
+  EXPECT_EQ(stats.processedStrides, 2);
+}
+
+TEST_F(ParquetReaderTest, restoresRequiredFilterAfterAdaptiveBloomBypass) {
+  auto filter = std::make_shared<BigintValuesUsingBloomFilter>(1, false);
+  filter->insert(0);
+  int64_t miss = 1;
+  while (miss <= 6 && filter->testInt64(miss)) {
+    ++miss;
+  }
+  ASSERT_LE(miss, 6);
+
+  const auto data = makeNamedRowVector(
+      "key", makeFlatVector<int64_t>({0, 0, miss, miss, 0, miss}));
+  auto* sink = write(data);
+  const auto rowType = data->rowType();
+  auto scanSpec = makeScanSpec(rowType);
+  auto* key = scanSpec->childByName("key");
+  key->setFilter(filter);
+  auto readerOptions = makeDefaultReaderOptions(scanSpec);
+  auto reader = createReaderInMemory(*sink, readerOptions);
+  ASSERT_EQ(reader->fileMetaData().numRowGroups(), 1);
+
+  auto options = makeRowReaderOpts(rowType);
+  options.setAdvisoryBloomFilter({0, filter, 2, 100});
+  auto rowReader = reader->createRowReader(options);
+
+  VectorPtr output = BaseVector::create(rowType, 0, leafPool_.get());
+  ASSERT_EQ(rowReader->next(2, output), 2);
+  test::assertEqualVectors(data->slice(0, 2), output);
+  ASSERT_EQ(rowReader->next(2, output), 2);
+  ASSERT_TRUE(key->advisoryBloomBypassed());
+  EXPECT_EQ(key->filterForMetadata(), filter.get());
+  ASSERT_FALSE(output->as<RowVector>()->childAt(0)->isLazy());
+  test::assertEqualVectors(data->slice(2, 2), output);
+
+  key->setFilter(std::make_shared<BigintRange>(0, 0, false));
+  scanSpec->resetCachedValues(true);
+  rowReader->resetFilterCaches();
+  ASSERT_EQ(rowReader->next(2, output), 2);
+  test::assertEqualVectors(data->slice(4, 1), output);
+  ASSERT_EQ(rowReader->next(2, output), 0);
+
+  dwio::common::RuntimeStats stats;
+  rowReader->updateRuntimeStats(stats);
+  EXPECT_EQ(stats.skippedStrides, 0);
+  EXPECT_EQ(stats.processedStrides, 1);
+  const auto& metrics = stats.formatSpecificStats.at(FileFormat::PARQUET);
+  EXPECT_EQ(
+      metrics.at(ParquetRuntimeStats::kAdaptiveBloomBypassedRows.first).sum, 2);
+  EXPECT_EQ(
+      metrics.at(ParquetRuntimeStats::kAdaptiveBloomInvalidatedSplits.first)
+          .sum,
+      1);
+}
+
+TEST_F(ParquetReaderTest, adaptiveBloomRetainsMergedExactFilter) {
+  BigintValuesUsingBloomFilter bloom(2, false);
+  bloom.insert(0);
+  bloom.insert(1);
+  BigintRange required(std::numeric_limits<int64_t>::min(), 0, false);
+  const FilterPtr filter(bloom.mergeWith(&required));
+  ASSERT_EQ(filter->kind(), FilterKind::kBigintValuesUsingBloomFilter);
+
+  const auto data =
+      makeNamedRowVector("key", makeFlatVector<int64_t>({0, 0, 1, 1}));
+  const auto rowType = data->rowType();
+  auto scanSpec = makeScanSpec(rowType);
+  auto* key = scanSpec->childByName("key");
+  key->setFilter(filter);
+  auto readerOptions = makeDefaultReaderOptions(scanSpec);
+  auto reader = createReaderInMemory(*write(data), readerOptions);
+
+  auto options = makeRowReaderOpts(rowType);
+  options.setAdvisoryBloomFilter({0, filter, 2, 100});
+  auto rowReader = reader->createRowReader(options);
+
+  VectorPtr output = BaseVector::create(rowType, 0, leafPool_.get());
+  ASSERT_EQ(rowReader->next(2, output), 2);
+  test::assertEqualVectors(data->slice(0, 2), output);
+  ASSERT_EQ(rowReader->next(2, output), 2);
+  EXPECT_EQ(output->size(), 0);
+  EXPECT_FALSE(key->advisoryBloomBypassed());
 }
 
 TEST_F(ParquetReaderTest, readTimeMillis) {

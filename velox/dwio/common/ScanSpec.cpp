@@ -458,15 +458,15 @@ bool testFilters(const ScanSpec& scanSpec, const dwio::common::Reader& reader) {
   const auto& fileType = reader.typeWithId();
   const auto& rowType = reader.rowType();
   for (const auto& child : scanSpec.children()) {
-    if (child->filter() == nullptr || child->isConstant() ||
+    const auto* filter = child->filterForMetadata();
+    if (!filter || child->isConstant() ||
         !rowType->containsChild(child->fieldName())) {
       continue;
     }
     const auto& column = fileType->childByName(child->fieldName());
     const auto stats = reader.columnStatistics(column->id());
     if (stats != nullptr &&
-        !testFilter(
-            child->filter(), stats.get(), numRows.value(), column->type())) {
+        !testFilter(filter, stats.get(), numRows.value(), column->type())) {
       return false;
     }
   }
@@ -562,6 +562,12 @@ ScanSpec* ScanSpec::addArrayElementFieldRecursively(const Type& type) {
   auto* child = addFieldRecursively(kArrayElementsFieldName, type, kNoChannel);
   child->isArrayElementOrMapEntry_ = true;
   return child;
+}
+
+std::shared_ptr<ScanSpec> ScanSpec::allFieldsRoot(const Type& type) {
+  auto root = std::make_shared<ScanSpec>("root");
+  root->addAllChildFields(type);
+  return root;
 }
 
 void ScanSpec::addAllChildFields(const Type& type) {
