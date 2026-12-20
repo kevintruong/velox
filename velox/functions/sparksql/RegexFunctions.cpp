@@ -20,11 +20,6 @@
 
 namespace facebook::velox::functions::sparksql {
 namespace {
-thread_local uint64_t numRegexCacheLimitExceeded = 0;
-
-void recordRegexCacheLimitExceeded() noexcept {
-  ++numRegexCacheLimitExceeded;
-}
 
 using ::re2::RE2;
 
@@ -40,7 +35,7 @@ using ::re2::RE2;
 // If position > length string, return string.
 template <typename T>
 struct RegexpReplaceFunction {
-  RegexpReplaceFunction() : cache_(0, recordRegexCacheLimitExceeded) {}
+  RegexpReplaceFunction() : cache_(0) {}
 
   VELOX_DEFINE_FUNCTION_TYPES(T);
 
@@ -190,10 +185,6 @@ struct RegexpReplaceFunction {
 
 } // namespace
 
-uint64_t regexCacheLimitExceededCount() {
-  return numRegexCacheLimitExceeded;
-}
-
 // These functions delegate to the RE2-based implementations in
 // velox/functions/lib/Re2Functions.h.
 std::shared_ptr<exec::VectorFunction> makeRLike(
@@ -315,7 +306,7 @@ struct RegexpInstrFunction {
   }
 
   std::optional<RE2> re_;
-  detail::ReCache cache_{0, recordRegexCacheLimitExceeded};
+  detail::ReCache cache_{0};
   std::string processedPatternBuf_;
 };
 

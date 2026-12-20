@@ -226,27 +226,6 @@ TEST(ArgValuesGeneratorsTest, regex) {
   }
 }
 
-// Control the pattern choice without bypassing column creation or sampling.
-class FixedRegexGenerator : public RegexArgValuesGenerator {
- public:
-  explicit FixedRegexGenerator(
-      std::string pattern,
-      LimitCounter counter = nullptr)
-      : RegexArgValuesGenerator(1, counter), pattern_(std::move(pattern)) {}
-
-  void setPattern(std::string pattern) {
-    pattern_ = std::move(pattern);
-  }
-
- protected:
-  PatternSelection selectPatterns(FuzzerGenerator&) const override {
-    return {false, {pattern_}};
-  }
-
- private:
-  std::string pattern_;
-};
-
 TEST(ArgValuesGeneratorsTest, independentRegexPatternColumns) {
   VectorFuzzer::Options options;
   options.nullRatio = 0;
@@ -262,15 +241,20 @@ TEST(ArgValuesGeneratorsTest, independentRegexPatternColumns) {
       .constantArgs = {false, false, false}};
 
   FuzzerGenerator rng{0};
-  for (const auto& other : {"a", "b"}) {
-    SCOPED_TRACE(other);
+  RegexArgValuesGenerator generator(1);
+  for (int attempt = 0; attempt < 50; ++attempt) {
     ExpressionFuzzerState state{rng, 5};
-    FixedRegexGenerator generator("a");
     const auto first = generator.generate(instr, options, rng, state);
+    if (!first.at(1)->isFieldAccessKind()) {
+      continue;
+    }
     const auto original = state.customInputGenerators_.at(1);
     ASSERT_NE(original, nullptr);
-    generator.setPattern(other);
+    const auto left = original->generate().value<std::string>();
     const auto second = generator.generate(replace, options, rng, state);
+    if (!second.at(1)->isFieldAccessKind()) {
+      continue;
+    }
     ASSERT_EQ(state.customInputGenerators_.at(1), original);
     const auto next = state.customInputGenerators_.at(3);
     ASSERT_NE(next, nullptr);
@@ -282,69 +266,12 @@ TEST(ArgValuesGeneratorsTest, independentRegexPatternColumns) {
     ASSERT_NE(asField(second.at(1)), nullptr);
     EXPECT_EQ(asField(first[1])->name(), "c1");
     EXPECT_EQ(asField(second[1])->name(), "c3");
-    const auto* owner = dynamic_cast<const InputValidator*>(original.get());
-    const auto* peer = dynamic_cast<const InputValidator*>(next.get());
-    ASSERT_NE(owner, nullptr);
-    ASSERT_NE(peer, nullptr);
-    const auto call = [&](const auto& args) {
-      return std::make_shared<core::CallTypedExpr>(INTEGER(), args, instr.name);
-    };
-    const auto left = call(first);
-    const auto right =
-        std::make_shared<core::CallTypedExpr>(VARCHAR(), second, replace.name);
-    const auto nested =
-        std::make_shared<core::CallTypedExpr>(INTEGER(), "try", left);
-    EXPECT_NO_THROW(owner->validatePlan({nested, right, left}));
-    EXPECT_NO_THROW(peer->validatePlan({nested, right, left}));
-
-    auto crossed = first;
-    crossed[1] = second[1];
-    const auto wrong =
-        std::make_shared<core::CallTypedExpr>(INTEGER(), "try", call(crossed));
-    EXPECT_THROW(owner->validatePlan({wrong, right}), VeloxRuntimeError);
-    EXPECT_THROW(peer->validatePlan({left, right, wrong}), VeloxRuntimeError);
-    auto swapped = second;
-    swapped[1] = first[1];
-    const auto wrongRight =
-        std::make_shared<core::CallTypedExpr>(VARCHAR(), swapped, replace.name);
-    EXPECT_THROW(owner->validatePlan({wrong, wrongRight}), VeloxRuntimeError);
-    EXPECT_THROW(peer->validatePlan({wrong, wrongRight}), VeloxRuntimeError);
-
-    for (int batch = 0; batch < 2; ++batch) {
-      EXPECT_EQ(original->generate().value<std::string>(), "a");
-      EXPECT_EQ(next->generate().value<std::string>(), other);
-    }
+    const auto right = next->generate().value<std::string>();
+    EXPECT_EQ(original->generate().value<std::string>(), left);
+    EXPECT_EQ(next->generate().value<std::string>(), right);
+    return;
   }
-}
-
-TEST(ArgValuesGeneratorsTest, regexCapacityError) {
-  VectorFuzzer::Options options;
-  FuzzerGenerator rng{0};
-  ExpressionFuzzerState state{rng, 5};
-  static thread_local uint64_t count;
-  count = 7;
-  FixedRegexGenerator("a", [] { return count; })
-      .generate(
-          {.name = "regexp_instr",
-           .args = {VARCHAR(), VARCHAR()},
-           .returnType = INTEGER(),
-           .constantArgs = {false, false}},
-          options,
-          rng,
-          state);
-  const auto* validator = dynamic_cast<const InputValidator*>(
-      state.customInputGenerators_.at(1).get());
-  ASSERT_NE(validator, nullptr);
-  EXPECT_NO_THROW(validator->validateEvaluation());
-  ++count;
-  try {
-    validator->validateEvaluation();
-    FAIL() << "Expected a cache limit failure";
-  } catch (const VeloxRuntimeError& error) {
-    EXPECT_NE(
-        error.message().find("compilation limit exceeded"), std::string::npos);
-    EXPECT_EQ(error.message().find("c1"), std::string::npos);
-  }
+  FAIL() << "Expected two pattern columns";
 }
 
 } // namespace

@@ -28,7 +28,6 @@
 #include "velox/expression/fuzzer/FuzzerRunner.h"
 #include "velox/expression/fuzzer/SparkSpecialFormSignatureGenerator.h"
 #include "velox/functions/prestosql/fuzzer/FloorCeilRoundArgTypesGenerator.h"
-#include "velox/functions/sparksql/RegexFunctions.h"
 #include "velox/functions/sparksql/SparkQueryConfig.h"
 #include "velox/functions/sparksql/fuzzer/AddSubtractArgTypesGenerator.h"
 #include "velox/functions/sparksql/fuzzer/DivideArgTypesGenerator.h"
@@ -133,8 +132,8 @@ int main(int argc, char** argv) {
            std::make_shared<MakeTimestampArgTypesGenerator>()}};
 
   auto regexGenerator = std::make_shared<RegexArgValuesGenerator>(
-      facebook::velox::core::QueryConfig(queryConfigs).exprMaxCompiledRegexes(),
-      facebook::velox::functions::sparksql::regexCacheLimitExceededCount);
+      facebook::velox::core::QueryConfig(queryConfigs)
+          .exprMaxCompiledRegexes());
   std::unordered_map<std::string, std::shared_ptr<ArgValuesGenerator>>
       argValuesGenerators = {
           {"levenshtein", std::make_shared<LevenshteinArgValuesGenerator>()},

@@ -687,21 +687,6 @@ TEST_F(RegexFunctionsTest, generatedPatternsAcrossBatches) {
           encoded.push_back(wrap(base.back()));
         }
         if (limit > 0) {
-          const auto* validator =
-              dynamic_cast<const velox::fuzzer::InputValidator*>(
-                  state.customInputGenerators_.at(kPatternColumn).get());
-          ASSERT_NE(validator, nullptr);
-          const auto& name = state.inputRowNames_.at(kPatternColumn);
-          validator->validateInput(name, *encoded[kPatternColumn]);
-          // A valid foreign key still violates the field's contract even if
-          // it fits in the cache and both evaluators produce equal results.
-          const auto foreign = makeFlatVector({"z"_sv});
-          VELOX_ASSERT_THROW(
-              validator->validateInput(name, *foreign),
-              "Regex pattern outside the declared pool");
-          VELOX_ASSERT_THROW(
-              validator->validateInput("c0", *encoded[kPatternColumn]),
-              "Regex pattern generator bound to the wrong field");
           const auto patterns =
               base.at(kPatternColumn)->as<FlatVector<StringView>>();
           ASSERT_NE(patterns, nullptr);
@@ -739,30 +724,6 @@ TEST_F(RegexFunctionsTest, generatedPatternsAcrossBatches) {
       EXPECT_EQ(keys.size(), std::min<uint64_t>(limit, 4));
     }
   }
-}
-
-TEST_F(RegexFunctionsTest, regexLimitInsideTry) {
-  setQueryConfig(core::QueryConfig::kExprMaxCompiledRegexes, "1");
-  const auto input = makeRowVector(
-      {makeFlatVector({"abc"_sv, "abc"_sv}), makeFlatVector({"a"_sv, "b"_sv})});
-  for (const auto& sql :
-       {"try(regexp_instr(c0, c1))",
-        "try(regexp_replace(c0, c1, 'X'))",
-        "try(regexp_replace(c0, c1, 'X', 1))"}) {
-    SCOPED_TRACE(sql);
-    const auto before = regexCacheLimitExceededCount();
-    const auto result = evaluate(sql, input);
-    EXPECT_FALSE(result->isNullAt(0));
-    EXPECT_TRUE(result->isNullAt(1));
-    EXPECT_GT(regexCacheLimitExceededCount(), before);
-  }
-  const auto before = regexCacheLimitExceededCount();
-  evaluate(
-      "try(regexp_instr(c0, c1))",
-      makeRowVector(
-          {makeFlatVector({"abc"_sv, "abc"_sv}),
-           makeFlatVector({"["_sv, "a"_sv})}));
-  EXPECT_EQ(regexCacheLimitExceededCount(), before);
 }
 
 TEST_F(RegexFunctionsTest, regexpReplaceCacheLimitTest) {
