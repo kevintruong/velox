@@ -672,6 +672,14 @@ TEST_F(RegexFunctionsTest, generatedPatternsAcrossBatches) {
       constexpr size_t kPatternColumn = 2;
       std::unordered_set<std::string> keys;
 
+      // Sample the only allowed key before both evaluators share the input.
+      std::optional<std::string> expectedPattern;
+      if (limit == 1) {
+        expectedPattern = state.customInputGenerators_.at(kPatternColumn)
+                              ->generate()
+                              .value<std::string>();
+      }
+
       // Keep the caches alive across both batches. Even if each batch fits,
       // a new pool in the second batch could overflow the cache.
       for (int batch = 0; batch < 2; ++batch) {
@@ -691,6 +699,9 @@ TEST_F(RegexFunctionsTest, generatedPatternsAcrossBatches) {
               base.at(kPatternColumn)->as<FlatVector<StringView>>();
           ASSERT_NE(patterns, nullptr);
           for (vector_size_t row = 0; row < kSize - 1; ++row) {
+            if (expectedPattern) {
+              ASSERT_EQ(patterns->valueAt(row).str(), *expectedPattern);
+            }
             keys.insert(prepareRegexpReplacePattern(patterns->valueAt(row)));
           }
         }
