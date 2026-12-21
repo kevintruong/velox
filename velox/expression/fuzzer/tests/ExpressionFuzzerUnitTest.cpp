@@ -318,6 +318,47 @@ TEST_F(ExpressionFuzzerUnitTest, likeConstants) {
   }
 }
 
+TEST_F(ExpressionFuzzerUnitTest, likeDynamicEscapeCoverage) {
+  const CallableSignature signature{
+      "like", {VARCHAR(), VARCHAR(), VARCHAR()}, false, BOOLEAN(), {}};
+  auto options = vectorfuzzer->getOptions();
+  options.nullRatio = 0;
+  for (int limit : {1, 2, 100}) {
+    SCOPED_TRACE(limit);
+    LikeArgValuesGenerator generator(limit);
+    FuzzerGenerator rng(7824);
+    bool sawValidOnly = false;
+    bool sawMixed = false;
+    for (int i = 0; i < 50; ++i) {
+      ExpressionFuzzerState state(rng, 1);
+      auto args = generator.generate(signature, options, rng, state);
+      if (args[1]->isConstantKind()) {
+        continue;
+      }
+      ASSERT_EQ(state.customInputGenerators_.size(), 2);
+      auto& escape = state.customInputGenerators_[1];
+      // A call should keep the same escape domain across batches.
+      std::set<std::string> first;
+      for (int batch = 0; batch < 2; ++batch) {
+        std::set<std::string> domain;
+        for (int row = 0; row < 100; ++row) {
+          domain.insert(escape->generate().value<TypeKind::VARCHAR>());
+        }
+        if (batch == 0) {
+          first = domain;
+        } else {
+          EXPECT_EQ(domain, first);
+        }
+      }
+      EXPECT_TRUE(first.count("!"));
+      sawMixed |= first.count("!!") != 0;
+      sawValidOnly |= first.count("!!") == 0;
+    }
+    EXPECT_TRUE(sawValidOnly);
+    EXPECT_TRUE(sawMixed);
+  }
+}
+
 TEST_F(ExpressionFuzzerUnitTest, likeAcrossBatches) {
   functions::prestosql::registerAllScalarFunctions();
   constexpr int kLimit = 2;
@@ -357,7 +398,8 @@ TEST_F(ExpressionFuzzerUnitTest, likeAcrossBatches) {
     domain.insert(
         state.customInputGenerators_[1]->generate().value<TypeKind::VARCHAR>());
   }
-  ASSERT_EQ(domain, (std::set<std::string>{"!", "#", "!!"}));
+  domain.erase("!!");
+  ASSERT_EQ(domain, (std::set<std::string>{"!", "#"}));
   for (int batch = 0; batch < 3; ++batch) {
     SCOPED_TRACE(batch);
     std::vector<variant> patterns{pattern->generate(), pattern->generate()};

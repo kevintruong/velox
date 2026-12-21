@@ -903,8 +903,11 @@ std::vector<core::TypedExprPtr> LikeArgValuesGenerator::generate(
   if (arity == 3) {
     auto escapes = kLikeEscapes;
     escapes.resize(numEscapes);
+    // Choose once per call so some batches compare values without TRY.
     // LikeGeneric rejects invalid lengths before looking up a cache key.
-    escapes.emplace_back("!!");
+    if (coinToss(rng, 0.5)) {
+      escapes.emplace_back("!!");
+    }
     inputs[2] = addColumn(escapes);
   }
   return inputs;
