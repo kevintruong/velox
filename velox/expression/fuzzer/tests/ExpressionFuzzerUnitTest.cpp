@@ -175,6 +175,7 @@ TEST_F(ExpressionFuzzerUnitTest, likePatternBudget) {
     bool sawLiteral = false;
     bool sawNull = false;
     bool sawMultipleKeys = false;
+    bool sawInvalidEscape = false;
     std::set<std::string> escapes;
     for (int i = 0; i < 50; ++i) {
       auto data = fuzzer.fuzzExpressions(ROW({BOOLEAN()}));
@@ -212,6 +213,10 @@ TEST_F(ExpressionFuzzerUnitTest, likePatternBudget) {
           }
           auto value = escape ? escape->valueAt<StringView>(row).str() : "";
           if (escape) {
+            if (value == "!!") {
+              sawInvalidEscape = true;
+              continue;
+            }
             ASSERT_EQ(value.size(), 1);
             escapes.insert(value);
           }
@@ -222,6 +227,7 @@ TEST_F(ExpressionFuzzerUnitTest, likePatternBudget) {
       sawMultipleKeys |= keys.size() > 1;
     }
     EXPECT_TRUE(sawLiteral);
+    EXPECT_EQ(sawInvalidEscape, limit > 0);
     EXPECT_EQ(sawNull, limit > 0);
     EXPECT_EQ(sawMultipleKeys, limit > 1);
     if (limit > 1) {
@@ -231,7 +237,37 @@ TEST_F(ExpressionFuzzerUnitTest, likePatternBudget) {
   }
 }
 
+TEST_F(ExpressionFuzzerUnitTest, likeLiteralNullRatio) {
+  LikeArgValuesGenerator generator(0);
+  auto options = vectorfuzzer->getOptions();
+  for (int arity : {2, 3}) {
+    SCOPED_TRACE(arity);
+    const CallableSignature signature{
+        "like", std::vector<TypePtr>(arity, VARCHAR()), false, BOOLEAN(), {}};
+    for (double ratio : {0.0, 1.0}) {
+      SCOPED_TRACE(ratio);
+      options.nullRatio = ratio;
+      FuzzerGenerator rng(7824);
+      ExpressionFuzzerState state(rng, 1);
+      for (int i = 0; i < 256; ++i) {
+        auto args = generator.generate(signature, options, rng, state);
+        std::vector<core::TypedExprPtr> lambdaArgs(arity);
+        generator.constrainLambdaArguments(lambdaArgs, rng, ratio);
+        for (int j = 1; j < arity; ++j) {
+          for (const auto& arg : {args[j], lambdaArgs[j]}) {
+            auto literal = core::TypedExprs::asConstant(arg);
+            ASSERT_NE(literal, nullptr);
+            ASSERT_EQ(literal->value().isNull(), ratio == 1.0);
+          }
+        }
+      }
+    }
+  }
+}
+
 TEST_F(ExpressionFuzzerUnitTest, likeConstants) {
+  auto options = vectorfuzzer->getOptions();
+  options.nullRatio = 0.2;
   LikeArgValuesGenerator generator(0);
   const CallableSignature signature{
       "like", {VARCHAR(), VARCHAR(), VARCHAR()}, false, BOOLEAN(), {}};
@@ -250,10 +286,9 @@ TEST_F(ExpressionFuzzerUnitTest, likeConstants) {
     for (int i = 0; i < 100; ++i) {
       std::vector<core::TypedExprPtr> args(3);
       if (lambda) {
-        generator.constrainLambdaArguments(args, rng);
+        generator.constrainLambdaArguments(args, rng, options.nullRatio);
       } else {
-        args = generator.generate(
-            signature, vectorfuzzer->getOptions(), rng, state);
+        args = generator.generate(signature, options, rng, state);
       }
       auto pattern = core::TypedExprs::asConstant(args[1]);
       auto escape = core::TypedExprs::asConstant(args[2]);
@@ -315,19 +350,22 @@ TEST_F(ExpressionFuzzerUnitTest, likeAcrossBatches) {
   raw[1] = 0;
   raw[2] = 1;
   auto& pattern = state.customInputGenerators_[0];
-  auto& escape = state.customInputGenerators_[1];
+  // Verify the generated domain, then choose an explicit order so the test
+  // does not depend on the sequence of escape draws.
+  std::set<std::string> domain;
+  for (int i = 0; i < 64; ++i) {
+    domain.insert(
+        state.customInputGenerators_[1]->generate().value<TypeKind::VARCHAR>());
+  }
+  ASSERT_EQ(domain, (std::set<std::string>{"!", "#", "!!"}));
   for (int batch = 0; batch < 3; ++batch) {
     SCOPED_TRACE(batch);
     std::vector<variant> patterns{pattern->generate(), pattern->generate()};
-    std::vector<variant> escapes{escape->generate(), escape->generate()};
     ASSERT_EQ(patterns[0], variant("a%b"));
     ASSERT_EQ(patterns[1], variant("a%b"));
-    if (batch < 2) {
-      ASSERT_EQ(escapes[0], variant("#"));
-      ASSERT_EQ(escapes[1], variant(batch == 0 ? "#" : "!"));
-    } else {
-      // Inject one new key outside the generated domain. It fits on its
-      // own and can only overflow if the previous keys were retained.
+    std::vector<variant> escapes{"#", batch == 0 ? "#" : "!"};
+    if (batch == 2) {
+      // A third valid key can only overflow if the others were retained.
       escapes = {"@", "@"};
     }
     std::vector<VectorPtr> columns{
@@ -368,6 +406,62 @@ TEST_F(ExpressionFuzzerUnitTest, likeAcrossBatches) {
   }
 }
 
+TEST_F(ExpressionFuzzerUnitTest, likeInvalidDynamicEscape) {
+  functions::prestosql::registerAllScalarFunctions();
+  auto field = [](const char* name) {
+    return std::make_shared<core::FieldAccessTypedExpr>(VARCHAR(), name);
+  };
+  auto like = std::make_shared<core::CallTypedExpr>(
+      BOOLEAN(), "like", field("s"), field("p"), field("e"));
+  auto expr = std::make_shared<core::CallTypedExpr>(BOOLEAN(), "try", like);
+  auto query = core::QueryCtx::create();
+  query->testingOverrideConfigUnsafe(
+      {{core::QueryConfig::kExprMaxCompiledRegexes, "1"},
+       {core::QueryConfig::kMinRowsForPeeling, "0"}});
+  core::ExecCtx ctx(pool.get(), query.get());
+  exec::ExprSet common({expr}, &ctx);
+  exec::ExprSetSimplified simplified({expr}, &ctx);
+
+  // The invalid escape occurs first in base order and twice in the dictionary.
+  // Both valid rows must still share the single available cache entry.
+  auto indices = allocateIndices(4, pool.get());
+  auto* raw = indices->asMutable<vector_size_t>();
+  raw[0] = 2;
+  raw[1] = 0;
+  raw[2] = 1;
+  raw[3] = 0;
+  std::vector<VectorPtr> columns;
+  for (const std::vector<variant>& values : std::vector<std::vector<variant>>{
+           {"ab", "ab", "ac"}, {"a%b", "a%b", "a%b"}, {"!!", "!", "!"}}) {
+    columns.push_back(
+        BaseVector::wrapInDictionary(
+            nullptr,
+            indices,
+            4,
+            BaseVector::createFromVariants(VARCHAR(), values, pool.get())));
+  }
+  auto input = std::make_shared<RowVector>(
+      pool.get(),
+      ROW({"s", "p", "e"}, {VARCHAR(), VARCHAR(), VARCHAR()}),
+      nullptr,
+      4,
+      columns);
+  auto flat = BaseVector::copy<RowVector>(*input);
+  exec::EvalCtx left(&ctx, &common, input.get());
+  exec::EvalCtx right(&ctx, &simplified, flat.get());
+  SelectivityVector rows(4);
+  std::vector<VectorPtr> actual, reference;
+  common.eval(0, 1, true, rows, left, actual);
+  simplified.eval(0, 1, true, rows, right, reference);
+  for (int row = 0; row < 4; ++row) {
+    EXPECT_TRUE(actual[0]->equalValueAt(reference[0].get(), row, row));
+    ASSERT_EQ(actual[0]->isNullAt(row), row == 1 || row == 3);
+    if (!actual[0]->isNullAt(row)) {
+      EXPECT_EQ(actual[0]->as<SimpleVector<bool>>()->valueAt(row), row == 2);
+    }
+  }
+}
+
 TEST_F(ExpressionFuzzerUnitTest, likeInMapFilter) {
   functions::prestosql::registerAllScalarFunctions();
   // Force the lambda from #7824. Its arguments come from map entries and
@@ -398,7 +492,9 @@ TEST_F(ExpressionFuzzerUnitTest, likeInMapFilter) {
   ASSERT_NE(body, nullptr);
   ASSERT_EQ(body->name(), "like");
   EXPECT_TRUE(body->inputs()[0]->isFieldAccessKind());
-  EXPECT_TRUE(body->inputs()[1]->isConstantKind());
+  ASSERT_TRUE(body->inputs()[1]->isConstantKind());
+  EXPECT_FALSE(
+      core::TypedExprs::asConstant(body->inputs()[1])->value().isNull());
 }
 
 TEST_F(ExpressionFuzzerUnitTest, exprBank) {

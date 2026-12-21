@@ -280,7 +280,8 @@ class LikeArgValuesGenerator : public ArgValuesGenerator {
 
   void constrainLambdaArguments(
       std::vector<core::TypedExprPtr>& inputs,
-      FuzzerGenerator& rng) const override;
+      FuzzerGenerator& rng,
+      double nullRatio) const override;
 
  private:
   const uint64_t maxCompiledRegexes_;

@@ -679,7 +679,8 @@ core::TypedExprPtr ExpressionFuzzer::generateArgFunction(const TypePtr& arg) {
   } else {
     if (auto it = argValuesGenerators_.find(name);
         it != argValuesGenerators_.end()) {
-      it->second->constrainLambdaArguments(inputs, rng_);
+      it->second->constrainLambdaArguments(
+          inputs, rng_, vectorFuzzer_->getOptions().nullRatio);
     }
     body = std::make_shared<core::CallTypedExpr>(returnType, inputs, name);
   }

@@ -821,7 +821,8 @@ const std::vector<variant> kLikeEscapes{"!", "#"};
 
 void setLikeConstants(
     std::vector<core::TypedExprPtr>& inputs,
-    FuzzerGenerator& rng) {
+    FuzzerGenerator& rng,
+    double nullRatio) {
   // Constant arguments bypass LikeGeneric's cache. Exercise arbitrary
   // strings and invalid escapes here without expanding the dynamic domain.
   const auto literal = [](variant value) {
@@ -829,28 +830,27 @@ void setLikeConstants(
         VARCHAR(), std::move(value));
   };
   const auto pick = [&](const std::vector<variant>& values) {
-    switch (rand<int>(rng, 0, 5)) {
-      case 0:
-        return literal(variant::null(TypeKind::VARCHAR));
-      case 1:
-        return literal(
-            RandomInputGenerator<StringView>(
-                rand<uint32_t>(rng), VARCHAR(), 0.0)
-                .generate());
-      default:
-        return literal(values[rand<size_t>(rng, 0, values.size() - 1)]);
+    if (coinToss(rng, 0.2)) {
+      return literal(
+          RandomInputGenerator<StringView>(rand<uint32_t>(rng), VARCHAR(), 0.0)
+              .generate());
     }
+    return literal(values[rand<size_t>(rng, 0, values.size() - 1)]);
   };
-  if (inputs.size() == 3 && coinToss(rng, 0.25)) {
-    // A dangling escape or a multi-character escape, with no nulls to
-    // short-circuit evaluation.
+  const bool nullPattern = coinToss(rng, nullRatio);
+  const bool nullEscape = inputs.size() == 3 && coinToss(rng, nullRatio);
+  if (inputs.size() == 3 && !nullPattern && !nullEscape &&
+      coinToss(rng, 0.25)) {
+    // Exercise a dangling escape or an invalid length on non-null pairs.
     inputs[1] = literal("a!");
     inputs[2] = literal(coinToss(rng, 0.5) ? "!" : "!!");
     return;
   }
-  inputs[1] = pick(kLikePatterns);
+  inputs[1] = nullPattern ? literal(variant::null(TypeKind::VARCHAR))
+                          : pick(kLikePatterns);
   if (inputs.size() == 3) {
-    inputs[2] = pick(kLikeEscapes);
+    inputs[2] = nullEscape ? literal(variant::null(TypeKind::VARCHAR))
+                           : pick(kLikeEscapes);
   }
 }
 
@@ -858,8 +858,9 @@ void setLikeConstants(
 
 void LikeArgValuesGenerator::constrainLambdaArguments(
     std::vector<core::TypedExprPtr>& inputs,
-    FuzzerGenerator& rng) const {
-  setLikeConstants(inputs, rng);
+    FuzzerGenerator& rng,
+    double nullRatio) const {
+  setLikeConstants(inputs, rng, nullRatio);
 }
 
 std::vector<core::TypedExprPtr> LikeArgValuesGenerator::generate(
@@ -872,7 +873,7 @@ std::vector<core::TypedExprPtr> LikeArgValuesGenerator::generate(
   // Leave the subject to ExpressionFuzzer, including nested expressions.
   std::vector<core::TypedExprPtr> inputs(arity);
   if (maxCompiledRegexes_ == 0 || coinToss(rng, 0.5)) {
-    setLikeConstants(inputs, rng);
+    setLikeConstants(inputs, rng, options.nullRatio);
     return inputs;
   }
 
@@ -902,6 +903,8 @@ std::vector<core::TypedExprPtr> LikeArgValuesGenerator::generate(
   if (arity == 3) {
     auto escapes = kLikeEscapes;
     escapes.resize(numEscapes);
+    // LikeGeneric rejects invalid lengths before looking up a cache key.
+    escapes.emplace_back("!!");
     inputs[2] = addColumn(escapes);
   }
   return inputs;

@@ -251,7 +251,8 @@ class ArgValuesGenerator {
   /// Override to constrain them without adding top-level input columns.
   virtual void constrainLambdaArguments(
       std::vector<core::TypedExprPtr>& /*inputs*/,
-      FuzzerGenerator& /*rng*/) const {}
+      FuzzerGenerator& /*rng*/,
+      double /*nullRatio*/) const {}
 
  protected:
   void populateInputTypesAndNames(
