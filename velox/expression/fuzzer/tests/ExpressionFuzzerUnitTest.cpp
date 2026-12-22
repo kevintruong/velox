@@ -103,7 +103,7 @@ TEST_F(ExpressionFuzzerUnitTest, restrictedLevelOfNesting) {
         makeOptionsWithMaxLevelNesting(maxLevelOfNesting),
     };
 
-    for (int i = 0; i < 5000; ++i) {
+    for (int i = 0; i < 16000; ++i) {
       auto expression = fuzzer.fuzzExpression().expressions[0];
       EXPECT_LE(countLevelOfNesting(expression), std::max(1, maxLevelOfNesting))
           << fmt::format(
@@ -172,6 +172,7 @@ TEST_F(ExpressionFuzzerUnitTest, likePatternBudget) {
         {},
         {{"like", std::make_shared<LikeArgValuesGenerator>(limit)}}};
     std::set<size_t> dynamicArities;
+    std::set<std::pair<bool, bool>> shapes;
     bool sawLiteral = false;
     bool sawNull = false;
     bool sawMultipleKeys = false;
@@ -181,11 +182,13 @@ TEST_F(ExpressionFuzzerUnitTest, likePatternBudget) {
       auto data = fuzzer.fuzzExpressions(ROW({BOOLEAN()}));
       const auto& args = data.expressions[0]->inputs();
       ASSERT_TRUE(args.size() == 2 || args.size() == 3);
-      if (args[1]->isConstantKind()) {
+      const bool literalPattern = args[1]->isConstantKind();
+      const bool literalEscape = args.size() == 2 || args[2]->isConstantKind();
+      if (args.size() == 3) {
+        shapes.emplace(literalPattern, literalEscape);
+      }
+      if (literalPattern && literalEscape) {
         sawLiteral = true;
-        if (args.size() == 3) {
-          EXPECT_TRUE(args[2]->isConstantKind());
-        }
         continue;
       }
 
@@ -197,6 +200,10 @@ TEST_F(ExpressionFuzzerUnitTest, likePatternBudget) {
         auto input = vectorfuzzer->fuzzInputRow(
             data.inputType, data.customInputGenerators);
         const auto column = [&](size_t index) {
+          if (auto value = core::TypedExprs::asConstant(args[index])) {
+            return BaseVector::wrapInConstant(
+                input->size(), 0, value->toConstantVector(pool.get()));
+          }
           auto field = core::TypedExprs::asFieldAccess(args[index]);
           VELOX_CHECK_NOT_NULL(field);
           return input->childAt(field->name());
@@ -226,6 +233,7 @@ TEST_F(ExpressionFuzzerUnitTest, likePatternBudget) {
       ASSERT_LE(keys.size(), limit);
       sawMultipleKeys |= keys.size() > 1;
     }
+    EXPECT_EQ(shapes.size(), limit == 0 ? 1 : 4);
     EXPECT_TRUE(sawLiteral);
     EXPECT_EQ(sawInvalidEscape, limit > 0);
     EXPECT_EQ(sawNull, limit > 0);
@@ -332,7 +340,7 @@ TEST_F(ExpressionFuzzerUnitTest, likeDynamicEscapeCoverage) {
     for (int i = 0; i < 50; ++i) {
       ExpressionFuzzerState state(rng, 1);
       auto args = generator.generate(signature, options, rng, state);
-      if (args[1]->isConstantKind()) {
+      if (args[1]->isConstantKind() || args[2]->isConstantKind()) {
         continue;
       }
       ASSERT_EQ(state.customInputGenerators_.size(), 2);
@@ -363,16 +371,24 @@ TEST_F(ExpressionFuzzerUnitTest, likeAcrossBatches) {
   functions::prestosql::registerAllScalarFunctions();
   constexpr int kLimit = 2;
   LikeArgValuesGenerator generator(kLimit);
-  // This seed selects a regex pattern with two possible escape characters.
+  // Find the regex pattern used below with two dynamic arguments.
   FuzzerGenerator rng(157);
   ExpressionFuzzerState state(rng, 1);
   auto options = vectorfuzzer->getOptions();
   options.nullRatio = 0;
-  auto args = generator.generate(
-      {"like", {VARCHAR(), VARCHAR(), VARCHAR()}, false, BOOLEAN(), {}},
-      options,
-      rng,
-      state);
+  std::vector<core::TypedExprPtr> args;
+  bool found = false;
+  for (int attempt = 0; attempt < 1000 && !found; ++attempt) {
+    state.reset();
+    args = generator.generate(
+        {"like", {VARCHAR(), VARCHAR(), VARCHAR()}, false, BOOLEAN(), {}},
+        options,
+        rng,
+        state);
+    found = state.customInputGenerators_.size() == 2 &&
+        state.customInputGenerators_[0]->generate() == variant("a%b");
+  }
+  ASSERT_TRUE(found);
   ASSERT_EQ(state.customInputGenerators_.size(), 2);
   args[0] = std::make_shared<core::FieldAccessTypedExpr>(VARCHAR(), "s");
   auto like = std::make_shared<core::CallTypedExpr>(BOOLEAN(), args, "like");

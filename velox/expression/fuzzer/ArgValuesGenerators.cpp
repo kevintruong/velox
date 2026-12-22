@@ -872,7 +872,10 @@ std::vector<core::TypedExprPtr> LikeArgValuesGenerator::generate(
   VELOX_CHECK(arity == 2 || arity == 3);
   // Leave the subject to ExpressionFuzzer, including nested expressions.
   std::vector<core::TypedExprPtr> inputs(arity);
-  if (maxCompiledRegexes_ == 0 || coinToss(rng, 0.5)) {
+  const bool literalPattern = maxCompiledRegexes_ == 0 || coinToss(rng, 0.5);
+  const bool literalEscape =
+      arity == 2 || maxCompiledRegexes_ == 0 || coinToss(rng, 0.5);
+  if (literalPattern && literalEscape) {
     setLikeConstants(inputs, rng, options.nullRatio);
     return inputs;
   }
@@ -889,7 +892,7 @@ std::vector<core::TypedExprPtr> LikeArgValuesGenerator::generate(
 
   // LikeGeneric caches (pattern, escape) across batches. Bound the Cartesian
   // product once per call so peeling cannot change which rows hit the limit.
-  const auto numEscapes = arity == 3
+  const auto numEscapes = !literalEscape
       ? std::min<uint64_t>(kLikeEscapes.size(), maxCompiledRegexes_)
       : 1;
   auto patterns = kLikePatterns;
@@ -899,16 +902,29 @@ std::vector<core::TypedExprPtr> LikeArgValuesGenerator::generate(
   }
   patterns.resize(
       std::min<uint64_t>(patterns.size(), maxCompiledRegexes_ / numEscapes));
-  inputs[1] = addColumn(patterns);
+  const auto argument = [&](const std::vector<variant>& values,
+                            bool literal) -> core::TypedExprPtr {
+    if (!literal) {
+      return addColumn(values);
+    }
+    return std::make_shared<core::ConstantTypedExpr>(
+        VARCHAR(),
+        coinToss(rng, options.nullRatio)
+            ? variant::null(TypeKind::VARCHAR)
+            : values[rand<size_t>(rng, 0, values.size() - 1)]);
+  };
+  inputs[1] = argument(patterns, literalPattern);
   if (arity == 3) {
     auto escapes = kLikeEscapes;
-    escapes.resize(numEscapes);
+    if (!literalEscape) {
+      escapes.resize(numEscapes);
+    }
     // Choose once per call so some batches compare values without TRY.
     // LikeGeneric rejects invalid lengths before looking up a cache key.
-    if (coinToss(rng, 0.5)) {
+    if (!literalEscape && coinToss(rng, 0.5)) {
       escapes.emplace_back("!!");
     }
-    inputs[2] = addColumn(escapes);
+    inputs[2] = argument(escapes, literalEscape);
   }
   return inputs;
 }
