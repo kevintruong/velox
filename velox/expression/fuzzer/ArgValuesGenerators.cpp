@@ -784,27 +784,22 @@ std::vector<core::TypedExprPtr> LevenshteinArgValuesGenerator::generate(
 }
 
 namespace {
-// SetConstrainedGenerator samples uniformly from its set. Apply the
-// configured null ratio independently of the number of patterns.
-class NullableSetGenerator final : public SetConstrainedGenerator {
- public:
-  NullableSetGenerator(
-      size_t seed,
-      const TypePtr& type,
-      const std::vector<variant>& values,
-      double nullRatio)
-      : SetConstrainedGenerator(seed, type, values) {
-    nullRatio_ = nullRatio;
-  }
-
-  variant generate() override {
-    if (rand<double>(rng_, 0.0, 1.0) < nullRatio_) {
-      return variant::null(type_->kind());
-    }
-    return SetConstrainedGenerator::generate();
-  }
-};
+constexpr size_t kPatternPoolSize = 4;
+const std::vector<variant>& regexPatterns() {
+  static const std::vector<variant> patterns{
+      "[a-z]+", "[0-9]+", "abc", "a", "^abc", "c$", "(ab)+", "a|b"};
+  return patterns;
+}
 } // namespace
+
+void RegexArgValuesGenerator::constrainLambdaArguments(
+    std::vector<core::TypedExprPtr>& inputs,
+    FuzzerGenerator& rng,
+    double /*nullRatio*/) const {
+  const auto& patterns = regexPatterns();
+  inputs.at(1) = std::make_shared<core::ConstantTypedExpr>(
+      VARCHAR(), patterns[rand<size_t>(rng, 0, patterns.size() - 1)]);
+}
 
 std::vector<core::TypedExprPtr> RegexArgValuesGenerator::generate(
     const CallableSignature& signature,
@@ -821,18 +816,22 @@ std::vector<core::TypedExprPtr> RegexArgValuesGenerator::generate(
         fmt::format("c{}", state.inputRowTypes_.size()));
     state.inputRowTypes_.push_back(type);
     state.customInputGenerators_.push_back(
-        std::make_shared<NullableSetGenerator>(
+        std::make_shared<SetConstrainedGenerator>(
             rand<uint32_t>(rng), type, values, options.nullRatio));
     inputs.push_back(
         std::make_shared<core::FieldAccessTypedExpr>(
             type, state.inputRowNames_.back()));
   };
 
-  addColumn({"!abc123", "!!!", "éabc", "abc abc", "123", ""});
-  std::vector<variant> patterns{
-      "[a-z]+", "[0-9]+", "abc", "a", "^abc", "c$", "(ab)+", "a|b"};
-  const bool literal = maxCompiledRegexes_ == 0 || rand<uint32_t>(rng, 0, 1);
-  const auto count = literal ? 1 : std::min<uint64_t>(4, maxCompiledRegexes_);
+  if (coinToss(rng, 0.5)) {
+    inputs.push_back(nullptr);
+  } else {
+    addColumn({"!abc123", "!!!", "éabc", "abc abc", "123", ""});
+  }
+  auto patterns = regexPatterns();
+  const bool literal =
+      maxCompiledRegexes_ < kPatternPoolSize || coinToss(rng, 0.5);
+  const auto count = literal ? 1 : kPatternPoolSize;
   // Sample without replacement using the fuzzer RNG so replay is independent
   // of the standard library's shuffle implementation.
   for (size_t i = 0; i < count; ++i) {
@@ -845,13 +844,22 @@ std::vector<core::TypedExprPtr> RegexArgValuesGenerator::generate(
   } else {
     // Both batches sample from the same bounded pool.
     patterns.resize(count);
+    if (coinToss(rng, 0.1)) {
+      patterns.back() = variant("[");
+    }
     addColumn(patterns);
   }
   if (signature.args.size() >= 3) {
-    addColumn({"X", ""});
+    if (coinToss(rng, 0.5)) {
+      inputs.push_back(nullptr);
+    } else {
+      addColumn({"X", ""});
+    }
   }
   if (signature.args.size() == 4) {
-    addColumn({1, 2, 4, 10});
+    addColumn(
+        coinToss(rng, 0.1) ? std::vector<variant>{0, 1, 2, 4, 10}
+                           : std::vector<variant>{1, 2, 4, 10});
   }
   return inputs;
 }

@@ -148,6 +148,8 @@ TEST(ArgValuesGeneratorsTest, regex) {
       RegexArgValuesGenerator generator(limit);
       bool sawLiteral = false;
       bool sawColumn = false;
+      bool delegatedSubject = false;
+      bool delegatedReplacement = false;
       for (int i = 0; i < 20; ++i) {
         state.reset();
         // An existing VARCHAR column must not supply unrestricted patterns.
@@ -169,6 +171,13 @@ TEST(ArgValuesGeneratorsTest, regex) {
 
         size_t column = 1;
         for (size_t j = 0; j < inputs.size(); ++j) {
+          if (!inputs[j]) {
+            ASSERT_TRUE(j == 0 || j == 2);
+            EXPECT_EQ(replayInputs[j], nullptr);
+            delegatedSubject |= j == 0;
+            delegatedReplacement |= j == 2;
+            continue;
+          }
           if (auto literal =
                   std::dynamic_pointer_cast<const core::ConstantTypedExpr>(
                       inputs[j])) {
@@ -197,15 +206,15 @@ TEST(ArgValuesGeneratorsTest, regex) {
                 const auto pattern = source->generate().value<std::string>();
                 EXPECT_EQ(
                     pattern,
-                    replay.customInputGenerators_.at(1)
+                    replay.customInputGenerators_.at(column - 2)
                         ->generate()
                         .value<std::string>());
                 patterns.insert(pattern);
               }
             }
-            EXPECT_EQ(patterns.size(), std::min<size_t>(4, limit));
+            EXPECT_EQ(patterns.size(), 4);
           } else if (j == 3) {
-            EXPECT_GT(source->generate().value<int32_t>(), 0);
+            EXPECT_GE(source->generate().value<int32_t>(), 0);
           }
         }
         EXPECT_EQ(state.inputRowTypes_.size(), column);
@@ -213,7 +222,9 @@ TEST(ArgValuesGeneratorsTest, regex) {
         EXPECT_EQ(state.customInputGenerators_.size(), column);
       }
       EXPECT_TRUE(sawLiteral);
-      EXPECT_EQ(sawColumn, limit > 0);
+      EXPECT_EQ(sawColumn, limit >= 4);
+      EXPECT_TRUE(delegatedSubject);
+      EXPECT_EQ(delegatedReplacement, args.size() >= 3);
 
       options.nullRatio = 1;
       state.reset();
@@ -241,34 +252,26 @@ TEST(ArgValuesGeneratorsTest, independentRegexPatternColumns) {
       .constantArgs = {false, false, false}};
 
   FuzzerGenerator rng{0};
-  RegexArgValuesGenerator generator(1);
+  RegexArgValuesGenerator generator(4);
   for (int attempt = 0; attempt < 50; ++attempt) {
     ExpressionFuzzerState state{rng, 5};
     const auto first = generator.generate(instr, options, rng, state);
     if (!first.at(1)->isFieldAccessKind()) {
       continue;
     }
-    const auto original = state.customInputGenerators_.at(1);
-    ASSERT_NE(original, nullptr);
-    const auto left = original->generate().value<std::string>();
     const auto second = generator.generate(replace, options, rng, state);
     if (!second.at(1)->isFieldAccessKind()) {
       continue;
     }
-    ASSERT_EQ(state.customInputGenerators_.at(1), original);
-    const auto next = state.customInputGenerators_.at(3);
-    ASSERT_NE(next, nullptr);
-    ASSERT_NE(next, original);
-    const auto asField = [](const auto& expr) {
-      return std::dynamic_pointer_cast<const core::FieldAccessTypedExpr>(expr);
+    const auto row = ROW(state.inputRowNames_, state.inputRowTypes_);
+    auto source = [&](const auto& expr) {
+      auto field =
+          std::dynamic_pointer_cast<const core::FieldAccessTypedExpr>(expr);
+      return state.customInputGenerators_.at(row->getChildIdx(field->name()));
     };
-    ASSERT_NE(asField(first.at(1)), nullptr);
-    ASSERT_NE(asField(second.at(1)), nullptr);
-    EXPECT_EQ(asField(first[1])->name(), "c1");
-    EXPECT_EQ(asField(second[1])->name(), "c3");
-    const auto right = next->generate().value<std::string>();
-    EXPECT_EQ(original->generate().value<std::string>(), left);
-    EXPECT_EQ(next->generate().value<std::string>(), right);
+    ASSERT_NE(source(first[1]), nullptr);
+    ASSERT_NE(source(second[1]), nullptr);
+    EXPECT_NE(source(first[1]), source(second[1]));
     return;
   }
   FAIL() << "Expected two pattern columns";

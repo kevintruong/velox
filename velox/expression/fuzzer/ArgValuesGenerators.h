@@ -280,6 +280,11 @@ class RegexArgValuesGenerator : public ArgValuesGenerator {
       FuzzerGenerator& rng,
       ExpressionFuzzerState& state) override;
 
+  void constrainLambdaArguments(
+      std::vector<core::TypedExprPtr>& inputs,
+      FuzzerGenerator& rng,
+      double nullRatio) const override;
+
  private:
   const uint64_t maxCompiledRegexes_;
 };
