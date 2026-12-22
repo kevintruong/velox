@@ -23,7 +23,6 @@
 #include "velox/functions/Udf.h"
 #include "velox/functions/lib/CheckedArithmetic.h"
 #include "velox/functions/lib/ComparatorUtil.h"
-#include "velox/functions/lib/GenericViewEquals.h"
 #include "velox/functions/prestosql/json/JsonStringUtil.h"
 #include "velox/functions/prestosql/json/SIMDJsonUtil.h"
 #include "velox/functions/prestosql/types/JsonType.h"
@@ -1106,7 +1105,7 @@ struct ArrayUnionFunction {
         folly::F14FastSet<
             Element,
             std::hash<Element>,
-            lib::GenericViewEqualsNullAsValue>,
+            exec::GenericViewEqualsNullAsValue>,
         util::floating_point::HashSetNaNAware<Element>>
         elementSet;
     elementSet.reserve(inputArray1.size() + inputArray2.size());

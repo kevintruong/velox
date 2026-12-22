@@ -164,12 +164,11 @@ TEST_F(ArrayUnionTest, complexTypes) {
 }
 
 TEST_F(ArrayUnionTest, nestedNulls) {
-  const auto lhs =
-      makeArrayVector({0}, makeArrayVectorFromJson<int64_t>({"[null, 1]"}));
-  const auto rhs = makeArrayVector(
-      {0}, makeArrayVectorFromJson<int64_t>({"[null, 2]", "[null, 1]"}));
-  const auto expected = makeArrayVector(
-      {0}, makeArrayVectorFromJson<int64_t>({"[null, 1]", "[null, 2]"}));
+  const auto lhs = makeNestedArrayVectorFromJson<int64_t>({"[[null, 1]]"});
+  const auto rhs =
+      makeNestedArrayVectorFromJson<int64_t>({"[[null, 2], [null, 1]]"});
+  const auto expected =
+      makeNestedArrayVectorFromJson<int64_t>({"[[null, 1], [null, 2]]"});
 
   testExpression("array_union(c0, c1)", {lhs, rhs}, expected);
 }

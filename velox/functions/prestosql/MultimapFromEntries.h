@@ -20,7 +20,6 @@
 #include "velox/common/base/VeloxException.h"
 #include "velox/expression/ComplexViewTypes.h"
 #include "velox/functions/Udf.h"
-#include "velox/functions/lib/GenericViewEquals.h"
 
 namespace facebook::velox::functions {
 
@@ -82,7 +81,7 @@ struct MultimapFromEntriesFunction {
       exec::GenericView,
       std::vector<std::optional<exec::GenericView>>,
       std::hash<exec::GenericView>,
-      lib::GenericViewEqualsNullAsValue>
+      exec::GenericViewEqualsNullAsValue>
       keyValuesMap_;
 
   // List of unique keys in the same order as they appear in inputArray.

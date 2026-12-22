@@ -168,9 +168,6 @@ struct BetweenFunction {
       result =
           util::floating_point::NaNAwareGreaterThanEqual<T>{}(value, low) &&
           util::floating_point::NaNAwareLessThanEqual<T>{}(value, high);
-    } else if constexpr (detail::ComparableView<T>) {
-      result = detail::compareForOrdering(value, low) >= 0 &&
-          detail::compareForOrdering(value, high) <= 0;
     } else {
       result = value >= low && value <= high;
     }

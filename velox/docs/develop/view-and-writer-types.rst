@@ -190,10 +190,7 @@ Each of these methods performs a linear search.
 All four methods require ``operator==``, which ``GenericView`` and ``RowView``
 no longer provide. For either key type, iterate over the entries and call
 ``entry.first.compare(key, flags)`` with explicit ``CompareFlags``. Handle
-``std::nullopt`` according to the function's contract. For example, Presto's
-``map_key_exists`` uses SQL equality. It returns true on the first match,
-raises a user error on the first indeterminate comparison, and returns
-false if the scan finishes without either.
+``std::nullopt`` according to the function's contract.
 
 **GenericView**
 

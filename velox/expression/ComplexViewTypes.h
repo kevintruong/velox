@@ -876,8 +876,11 @@ class RowView {
   }
 
  public:
-  RowView(const reader_t* childReaders, vector_size_t offset)
-      : childReaders_{childReaders}, offset_{offset} {}
+  RowView(
+      const BaseVector* row,
+      const reader_t* childReaders,
+      vector_size_t offset)
+      : row_{row}, childReaders_{childReaders}, offset_{offset} {}
 
   template <size_t I>
   elem_n_t<I> at() const {
@@ -902,46 +905,10 @@ class RowView {
 
   std::optional<int32_t> compare(const RowView& other, const CompareFlags flags)
       const {
-    return compareImpl(other, flags, /*hasIndeterminate=*/false);
+    return row_->compare(other.row_, offset_, other.offset_, flags);
   }
 
  private:
-  void initialize() {
-    initializeImpl(std::index_sequence_for<T...>());
-  }
-
-  template <std::size_t Is = 0>
-  std::optional<int32_t> compareImpl(
-      const RowView& other,
-      const CompareFlags flags,
-      bool hasIndeterminate) const {
-    if constexpr (Is < sizeof...(T)) {
-      const auto& left = *std::get<Is>(*childReaders_);
-      const auto& right = *std::get<Is>(*other.childReaders_);
-      // A dictionary can add nulls that are absent from the base vector.
-      const bool leftNull = !left.isSet(offset_);
-      const bool rightNull = !right.isSet(other.offset_);
-      const auto result = leftNull || rightNull
-          ? BaseVector::compareNulls(leftNull, rightNull, flags)
-          : left.baseVector()->compare(
-                right.baseVector(),
-                left.index(offset_),
-                right.index(other.offset_),
-                flags);
-      if (result.has_value() && result.value() != 0) {
-        return result;
-      }
-
-      // A later field can still prove the rows unequal.
-      return compareImpl<Is + 1>(
-          other, flags, hasIndeterminate || !result.has_value());
-    }
-    if (hasIndeterminate) {
-      return kIndeterminate;
-    }
-    return 0;
-  }
-
   using children_types = std::tuple<T...>;
   template <std::size_t... Is>
   void materializeImpl(materialize_t& result, std::index_sequence<Is...>)
@@ -962,6 +929,7 @@ class RowView {
         }(),
         ...);
   }
+  const BaseVector* row_;
   const reader_t* childReaders_;
   vector_size_t offset_;
 };
@@ -1171,6 +1139,34 @@ class GenericView {
   std::array<std::shared_ptr<void>, 3>& castReaders_;
   std::optional<const std::type_info*>& castTypeInfo_;
   vector_size_t index_;
+};
+
+/// Equality for hash containers keyed by GenericView.
+template <CompareFlags::NullHandlingMode mode>
+struct GenericViewEquals {
+  bool operator()(const GenericView& lhs, const GenericView& rhs) const {
+    const auto result = lhs.compare(rhs, CompareFlags::equality(mode));
+    if constexpr (
+        mode == CompareFlags::NullHandlingMode::kNullAsIndeterminate) {
+      VELOX_USER_CHECK(
+          result.has_value(), "Comparison on null elements is not supported");
+    }
+    return result.value() == 0;
+  }
+};
+
+using GenericViewEqualsNullAsValue =
+    GenericViewEquals<CompareFlags::NullHandlingMode::kNullAsValue>;
+using GenericViewEqualsNullAsIndeterminate =
+    GenericViewEquals<CompareFlags::NullHandlingMode::kNullAsIndeterminate>;
+
+/// map_intersect and map_keys_overlap treat unknown as a non-match.
+struct GenericViewEqualsOrFalse {
+  bool operator()(const GenericView& lhs, const GenericView& rhs) const {
+    static constexpr auto kFlags = CompareFlags::equality(
+        CompareFlags::NullHandlingMode::kNullAsIndeterminate);
+    return lhs.compare(rhs, kFlags) == 0;
+  }
 };
 
 template <typename T>

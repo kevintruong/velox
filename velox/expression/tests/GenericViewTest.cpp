@@ -22,13 +22,12 @@
 #include "velox/common/testutil/OptionalEmpty.h"
 #include "velox/expression/VectorReaders.h"
 #include "velox/functions/Udf.h"
-#include "velox/functions/lib/GenericViewEquals.h"
 #include "velox/functions/prestosql/tests/utils/FunctionBaseTest.h"
 #include "velox/type/Type.h"
 
 namespace facebook::velox {
 namespace {
-constexpr functions::lib::GenericViewEqualsNullAsValue kEqualAsValues{};
+constexpr exec::GenericViewEqualsNullAsValue kEqualAsValues{};
 
 DecodedVector* decode(DecodedVector& decoder, const BaseVector& vector) {
   SelectivityVector rows(vector.size());
@@ -167,6 +166,14 @@ TEST_F(GenericViewTest, compare) {
     ASSERT_EQ(reader[0].compare(reader[1], flags).value(), -1);
     ASSERT_EQ(reader[0].compare(reader[0], flags), kIndeterminate);
     ASSERT_TRUE(kEqualAsValues(reader[0], reader[0]));
+    const exec::GenericViewEqualsNullAsIndeterminate checkedEqual;
+    const exec::GenericViewEqualsOrFalse equalOrFalse;
+    VELOX_ASSERT_THROW(
+        checkedEqual(reader[0], reader[0]),
+        "Comparison on null elements is not supported");
+    EXPECT_FALSE(equalOrFalse(reader[0], reader[0]));
+    EXPECT_FALSE(checkedEqual(reader[0], reader[1]));
+    EXPECT_FALSE(equalOrFalse(reader[0], reader[1]));
   }
 }
 
@@ -815,7 +822,7 @@ struct ArrayHasDuplicateFunc {
     std::unordered_set<
         arg_type<Any>,
         std::hash<arg_type<Any>>,
-        functions::lib::GenericViewEqualsNullAsValue>
+        exec::GenericViewEqualsNullAsValue>
         set;
     for (auto item : input) {
       if (!item.has_value()) {
