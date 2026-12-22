@@ -661,8 +661,7 @@ TEST_F(RegexFunctionsTest, generatedPatternsAcrossBatches) {
       }
       ASSERT_EQ(args[1]->isFieldAccessKind(), limit >= 4);
       // Isolate cache behavior from subject, position and replacement errors.
-      args[0] =
-          std::make_shared<core::ConstantTypedExpr>(VARCHAR(), variant("abc"));
+      args[0] = std::make_shared<core::FieldAccessTypedExpr>(VARCHAR(), "c0");
       if (args.size() >= 3) {
         args[2] =
             std::make_shared<core::ConstantTypedExpr>(VARCHAR(), variant("X"));
@@ -695,6 +694,10 @@ TEST_F(RegexFunctionsTest, generatedPatternsAcrossBatches) {
         for (size_t i = 0; i < state.inputRowTypes_.size(); ++i) {
           base.push_back(vectors.fuzzFlat(
               state.inputRowTypes_[i], state.customInputGenerators_.at(i)));
+          if (i == 0) {
+            base.back() = makeFlatVector<StringView>(
+                kSize, [](auto) { return "abc"_sv; });
+          }
           if (limit >= 4 && i == patternColumn) {
             // Mask a pattern independently of the common dictionary nulls.
             base.back()->setNull(kSize - 1, true);
