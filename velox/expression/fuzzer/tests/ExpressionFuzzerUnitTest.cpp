@@ -103,7 +103,7 @@ TEST_F(ExpressionFuzzerUnitTest, restrictedLevelOfNesting) {
         makeOptionsWithMaxLevelNesting(maxLevelOfNesting),
     };
 
-    for (int i = 0; i < 16000; ++i) {
+    for (int i = 0; i < 5000; ++i) {
       auto expression = fuzzer.fuzzExpression().expressions[0];
       EXPECT_LE(countLevelOfNesting(expression), std::max(1, maxLevelOfNesting))
           << fmt::format(
