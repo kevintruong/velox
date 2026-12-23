@@ -72,6 +72,17 @@ target_link_libraries(
   GTest::gtest_main
 )
 
+add_executable(velox_gather_copy_benchmark GatherCopyBenchmark.cpp)
+
+target_link_libraries(
+  velox_gather_copy_benchmark
+  velox_exec
+  velox_vector_fuzzer
+  velox_vector_test_lib
+  Folly::follybenchmark
+  GTest::gtest
+)
+
 add_executable(velox_hash_rows_benchmark HashRowsBenchmark.cpp)
 
 target_link_libraries(velox_hash_rows_benchmark Folly::folly Folly::follybenchmark)
@@ -203,19 +214,6 @@ target_link_libraries(
   velox_vector_test_lib
   Folly::follybenchmark
 )
-
-add_library(velox_sort_benchmark_lib SortBenchmarkCase.cpp SortBenchmarkRunner.cpp)
-velox_add_test_headers(velox_sort_benchmark_lib SortBenchmarkCase.h SortBenchmarkRunner.h)
-
-target_link_libraries(velox_sort_benchmark_lib velox_exec velox_vector_fuzzer Folly::follybenchmark)
-
-add_executable(velox_sort_suite_benchmark SortBenchmark.cpp)
-
-target_link_libraries(velox_sort_suite_benchmark velox_sort_benchmark_lib velox_tpch_gen)
-
-add_executable(velox_sort_config_benchmark SortConfigBenchmark.cpp)
-
-target_link_libraries(velox_sort_config_benchmark velox_sort_benchmark_lib)
 
 add_executable(velox_window_prefixsort_benchmark WindowPrefixSortBenchmark.cpp)
 
