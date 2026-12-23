@@ -208,10 +208,13 @@ TEST_F(ExpressionFuzzerUnitTest, likePatternBudget) {
           VELOX_CHECK_NOT_NULL(field);
           return input->childAt(field->name());
         };
-        DecodedVector pattern(*column(1));
+        auto patternColumn = column(1);
+        DecodedVector pattern(*patternColumn);
+        VectorPtr escapeColumn;
         std::optional<DecodedVector> escape;
         if (args.size() == 3) {
-          escape.emplace(*column(2));
+          escapeColumn = column(2);
+          escape.emplace(*escapeColumn);
         }
         for (int row = 0; row < input->size(); ++row) {
           if (pattern.isNullAt(row) || (escape && escape->isNullAt(row))) {
