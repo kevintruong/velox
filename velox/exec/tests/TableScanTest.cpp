@@ -767,15 +767,8 @@ TEST_F(TableScanTest, subfieldPruningRowType) {
   auto rowType = ROW("e", columnType);
   auto vectors = makeVectors(10, 1'000, rowType);
   auto filePath = writeToFile(vectors);
-  std::vector<common::Subfield> requiredSubfields;
-  requiredSubfields.emplace_back("e.c");
   connector::ColumnHandleMap assignments;
-  assignments["e"] = std::make_shared<HiveColumnHandle>(
-      "e",
-      connector::FileColumnHandle::ColumnType::kRegular,
-      columnType,
-      columnType,
-      std::move(requiredSubfields));
+  assignments["e"] = makeColumnHandle("e", columnType, {"e.c"});
   auto op = PlanBuilder()
                 .startTableScan()
                 .outputType(rowType)
@@ -822,15 +815,8 @@ TEST_F(TableScanTest, subfieldPruningRemainingFilterSubfieldsMissing) {
   auto rowType = ROW("e", columnType);
   auto vectors = makeVectors(10, 1'000, rowType);
   auto filePath = writeToFile(vectors);
-  std::vector<common::Subfield> requiredSubfields;
-  requiredSubfields.emplace_back("e.c");
   connector::ColumnHandleMap assignments;
-  assignments["e"] = std::make_shared<HiveColumnHandle>(
-      "e",
-      connector::FileColumnHandle::ColumnType::kRegular,
-      columnType,
-      columnType,
-      std::move(requiredSubfields));
+  assignments["e"] = makeColumnHandle("e", columnType, {"e.c"});
 
   auto op = PlanBuilder()
                 .startTableScan()
@@ -880,11 +866,7 @@ TEST_F(TableScanTest, subfieldPruningRemainingFilterRootFieldMissing) {
   auto vectors = makeVectors(10, 1'000, rowType);
   auto filePath = writeToFile(vectors);
   connector::ColumnHandleMap assignments;
-  assignments["d"] = std::make_shared<HiveColumnHandle>(
-      "d",
-      connector::FileColumnHandle::ColumnType::kRegular,
-      BIGINT(),
-      BIGINT());
+  assignments["d"] = regularColumn("d", BIGINT());
   auto op = PlanBuilder()
                 .startTableScan()
                 .outputType(ROW({{"d", BIGINT()}}))
@@ -924,22 +906,13 @@ TEST_F(TableScanTest, subfieldPruningRemainingFilterStruct) {
          ++filterColumn) {
       SCOPED_TRACE(fmt::format("{} {}", outputColumn, filterColumn));
       connector::ColumnHandleMap assignments;
-      assignments["d"] = std::make_shared<HiveColumnHandle>(
-          "d",
-          connector::FileColumnHandle::ColumnType::kRegular,
-          BIGINT(),
-          BIGINT());
+      assignments["d"] = regularColumn("d", BIGINT());
       if (outputColumn > kNoOutput) {
-        std::vector<common::Subfield> subfields;
+        std::vector<std::string> subfields;
         if (outputColumn == kSubfieldOnly) {
           subfields.emplace_back("c.b");
         }
-        assignments["c"] = std::make_shared<HiveColumnHandle>(
-            "c",
-            connector::FileColumnHandle::ColumnType::kRegular,
-            structType,
-            structType,
-            std::move(subfields));
+        assignments["c"] = makeColumnHandle("c", structType, subfields);
       }
       std::string remainingFilter;
       if (filterColumn == kWholeColumn) {
@@ -1011,22 +984,13 @@ TEST_F(TableScanTest, subfieldPruningRemainingFilterMap) {
          ++filterColumn) {
       SCOPED_TRACE(fmt::format("{} {}", outputColumn, filterColumn));
       connector::ColumnHandleMap assignments;
-      assignments["a"] = std::make_shared<HiveColumnHandle>(
-          "a",
-          connector::FileColumnHandle::ColumnType::kRegular,
-          BIGINT(),
-          BIGINT());
+      assignments["a"] = regularColumn("a", BIGINT());
       if (outputColumn > kNoOutput) {
-        std::vector<common::Subfield> subfields;
+        std::vector<std::string> subfields;
         if (outputColumn == kSubfieldOnly) {
           subfields.emplace_back("b[1]");
         }
-        assignments["b"] = std::make_shared<HiveColumnHandle>(
-            "b",
-            connector::FileColumnHandle::ColumnType::kRegular,
-            mapType,
-            mapType,
-            std::move(subfields));
+        assignments["b"] = makeColumnHandle("b", mapType, subfields);
       }
       std::string remainingFilter;
       if (filterColumn == kWholeColumn) {
@@ -1078,6 +1042,73 @@ TEST_F(TableScanTest, subfieldPruningRemainingFilterMap) {
   }
 }
 
+// When the table handle reports its required subfields complete, the scan reads
+// only the subfields its column handles list, including filter column handles.
+TEST_F(TableScanTest, subfieldsComplete) {
+  auto mapVector = makeMapVectorFromJson<int64_t, int64_t>({
+      "{0: 0, 1: 1, 2: 2}",
+      "{0: 0, 1: 1, 2: 2}",
+      "{0: 0, 1: 1, 2: 2}",
+  });
+  auto mapType = mapVector->type();
+  auto vector = makeRowVector(
+      {"a", "b"}, {makeFlatVector<int64_t>({0, 1, 2}), mapVector});
+  auto rowType = vector->rowType();
+  auto filePath = writeToFile(vector);
+
+  // 'b' is projected with subfield b[0], and the remaining filter reads b[0].
+  // The output map shows what the scan read: all 3 entries, or only key 0 when
+  // the required subfields are complete.
+  {
+    auto makePlan = [&](bool complete) {
+      return PlanBuilder()
+          .startTableScan()
+          .outputType(ROW("b", mapType))
+          .dataColumns(rowType)
+          .remainingFilter("element_at(b, 0) = 0")
+          .requiredSubfieldsComplete(complete)
+          .assignments({{"b", makeColumnHandle("b", mapType, {"b[0]"})}})
+          .endTableScan()
+          .project({"cardinality(b)"})
+          .planNode();
+    };
+
+    AssertQueryBuilder(makePlan(false))
+        .split(makeHiveConnectorSplit(filePath))
+        .assertResults(makeRowVector({makeFlatVector<int64_t>({3, 3, 3})}));
+
+    AssertQueryBuilder(makePlan(true))
+        .split(makeHiveConnectorSplit(filePath))
+        .assertResults(makeRowVector({makeFlatVector<int64_t>({1, 1, 1})}));
+  }
+
+  // 'b' is read only by the remaining filter, and its filter column handle
+  // lists only b[0]. The filter counts the map entries the scan read, so rows
+  // pass only when the required subfields are complete.
+  {
+    auto makePlan = [&](bool complete) {
+      return PlanBuilder()
+          .startTableScan()
+          .outputType(ROW("a", BIGINT()))
+          .dataColumns(rowType)
+          .remainingFilter("cardinality(b) = 1")
+          .filterColumnHandles({makeColumnHandle("b", mapType, {"b[0]"})})
+          .requiredSubfieldsComplete(complete)
+          .assignments({{"a", regularColumn("a", BIGINT())}})
+          .endTableScan()
+          .planNode();
+    };
+
+    AssertQueryBuilder(makePlan(false))
+        .split(makeHiveConnectorSplit(filePath))
+        .assertResults(makeRowVector({makeFlatVector<int64_t>({})}));
+
+    AssertQueryBuilder(makePlan(true))
+        .split(makeHiveConnectorSplit(filePath))
+        .assertResults(makeRowVector({makeFlatVector<int64_t>({0, 1, 2})}));
+  }
+}
+
 TEST_F(TableScanTest, subfieldPruningMapType) {
   auto valueType = ROW({{"a", BIGINT()}, {"b", DOUBLE()}});
   auto mapType = MAP(BIGINT(), valueType);
@@ -1106,17 +1137,8 @@ TEST_F(TableScanTest, subfieldPruningMapType) {
   }
   auto rowType = vectors[0]->rowType();
   auto filePath = writeToFile(vectors);
-  std::vector<common::Subfield> requiredSubfields;
-  requiredSubfields.emplace_back("c[0]");
-  requiredSubfields.emplace_back("c[2]");
-  requiredSubfields.emplace_back("c[4]");
   connector::ColumnHandleMap assignments;
-  assignments["c"] = std::make_shared<HiveColumnHandle>(
-      "c",
-      connector::FileColumnHandle::ColumnType::kRegular,
-      mapType,
-      mapType,
-      std::move(requiredSubfields));
+  assignments["c"] = makeColumnHandle("c", mapType, {"c[0]", "c[2]", "c[4]"});
   auto op = PlanBuilder()
                 .startTableScan()
                 .outputType(rowType)
@@ -1190,15 +1212,8 @@ TEST_F(TableScanTest, subfieldPruningArrayType) {
   }
   auto rowType = vectors[0]->rowType();
   auto filePath = writeToFile(vectors);
-  std::vector<common::Subfield> requiredSubfields;
-  requiredSubfields.emplace_back("c[3]");
   connector::ColumnHandleMap assignments;
-  assignments["c"] = std::make_shared<HiveColumnHandle>(
-      "c",
-      connector::FileColumnHandle::ColumnType::kRegular,
-      arrayType,
-      arrayType,
-      std::move(requiredSubfields));
+  assignments["c"] = makeColumnHandle("c", arrayType, {"c[3]"});
   auto op = PlanBuilder()
                 .startTableScan()
                 .outputType(rowType)
@@ -1997,6 +2012,84 @@ TEST_F(TableScanTest, preloadingSplitClose) {
     baton.post();
   }
   latch.wait();
+}
+
+// The scan takes the second split once its preload is done, at which point the
+// task stops tracking the split, and then fails before taking the split's data
+// source. Only the scan can then close the data source, which references the
+// split and holds memory from the query's pools.
+DEBUG_ONLY_TEST_F(TableScanTest, failAfterTakingPreloadedSplit) {
+  const auto vectors = makeVectors(2, 100);
+  const auto filePaths = writeToFiles(vectors);
+  const auto plan = tableScanNode();
+  const auto scanNodeId = plan->id();
+  auto firstSplit = makeHiveSplit(filePaths[0]->getPath());
+  auto secondSplit = makeHiveSplit(filePaths[1]->getPath());
+  const std::weak_ptr<connector::ConnectorSplit> weakSecondSplit =
+      secondSplit.connectorSplit;
+
+  // Holds the driver until both splits are queued, so that its first split
+  // request preloads both.
+  std::atomic_bool driverStarted{false};
+  folly::Baton<> driverWaiting;
+  folly::Baton<> splitsAdded;
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::exec::TableScan::getSplit",
+      std::function<void(const TableScan*)>([&](const TableScan* /*scan*/) {
+        if (driverStarted.exchange(true)) {
+          return;
+        }
+        driverWaiting.post();
+        splitsAdded.wait();
+      }));
+
+  folly::Baton<> secondSplitPrepared;
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::AsyncSource::makeItem::afterNotify",
+      std::function<void(void*)>([&](void* source) {
+        const auto split = weakSecondSplit.lock();
+        if (split != nullptr && split->dataSource.get() == source) {
+          secondSplitPrepared.post();
+        }
+      }));
+
+  std::atomic_int numSplits{0};
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::exec::TableScan::getOutput::gotSplit",
+      std::function<void(const TableScan*)>([&](const TableScan* /*scan*/) {
+        if (++numSplits == 1) {
+          // Lets the next split request take the second split ready.
+          secondSplitPrepared.wait();
+          return;
+        }
+        VELOX_FAIL("Injected failure");
+      }));
+
+  std::weak_ptr<Task> weakTask;
+  std::weak_ptr<memory::MemoryPool> weakQueryPool;
+  std::thread queryThread([&]() {
+    VELOX_ASSERT_THROW(
+        AssertQueryBuilder(plan)
+            .maxDrivers(1)
+            .config(core::QueryConfig::kMaxSplitPreloadPerDriver, "2")
+            .beforeTaskStart([&](Task& task) {
+              weakTask = task.shared_from_this();
+              weakQueryPool = task.queryCtx()->pool()->shared_from_this();
+            })
+            .copyResults(pool()),
+        "Injected failure");
+  });
+  driverWaiting.wait();
+  {
+    const auto task = weakTask.lock();
+    task->addSplit(scanNodeId, std::move(firstSplit));
+    task->addSplit(scanNodeId, std::move(secondSplit));
+    task->noMoreSplits(scanNodeId);
+  }
+  splitsAdded.post();
+  queryThread.join();
+  TaskMonitor::waitForAllTasksDeleted();
+  EXPECT_TRUE(weakQueryPool.expired());
 }
 
 TEST_F(TableScanTest, waitForSplit) {
@@ -3666,21 +3759,23 @@ TEST_F(TableScanTest, bucketConversion) {
   {
     SCOPED_TRACE("With row number");
     auto outputType = ROW({"c2", "c1"}, BIGINT());
-    auto plan = PlanBuilder()
-                    .startTableScan()
-                    .outputType(outputType)
-                    .dataColumns(schema)
-                    .assignments({
-                        {"c2",
-                         std::make_shared<HiveColumnHandle>(
-                             "c2",
-                             connector::FileColumnHandle::ColumnType::kRowIndex,
-                             BIGINT(),
-                             BIGINT())},
-                        {"c1", makeColumnHandle("c1", BIGINT(), {})},
-                    })
-                    .endTableScan()
-                    .planNode();
+    auto plan =
+        PlanBuilder()
+            .startTableScan()
+            .outputType(outputType)
+            .dataColumns(schema)
+            .assignments({
+                {"c2",
+                 makeColumnHandle(
+                     "c2",
+                     BIGINT(),
+                     BIGINT(),
+                     {},
+                     connector::FileColumnHandle::ColumnType::kRowIndex)},
+                {"c1", makeColumnHandle("c1", BIGINT(), {})},
+            })
+            .endTableScan()
+            .planNode();
     std::vector<int64_t> c1;
     for (int bucket : selectedBuckets) {
       for (int i = bucket; i < 2 * kSize + 1; i += kNewNumBuckets) {
@@ -6038,11 +6133,12 @@ TEST_F(TableScanTest, rowNumberInRemainingFilter) {
                   .assignments({
                       {"c0", makeColumnHandle("c0", BIGINT(), {})},
                       {"r1",
-                       std::make_shared<HiveColumnHandle>(
+                       makeColumnHandle(
                            "r1",
-                           connector::FileColumnHandle::ColumnType::kRowIndex,
                            BIGINT(),
-                           BIGINT())},
+                           BIGINT(),
+                           {},
+                           connector::FileColumnHandle::ColumnType::kRowIndex)},
                   })
                   .endTableScan()
                   .planNode();
@@ -6072,11 +6168,12 @@ TEST_F(TableScanTest, rowIndexWithFilterOnPartitionKeyOnly) {
   auto outputType = ROW({{"row_index", BIGINT()}, {"p", INTEGER()}});
 
   connector::ColumnHandleMap assignments;
-  assignments["row_index"] = std::make_shared<HiveColumnHandle>(
+  assignments["row_index"] = makeColumnHandle(
       "row_index",
-      connector::FileColumnHandle::ColumnType::kRowIndex,
       BIGINT(),
-      BIGINT());
+      BIGINT(),
+      {},
+      connector::FileColumnHandle::ColumnType::kRowIndex);
   assignments["p"] = makeColumnHandle(
       "p",
       INTEGER(),
@@ -6134,11 +6231,12 @@ TEST_F(TableScanTest, rowIndexWithDynamicFilterOnPartitionKey) {
   auto outputType = ROW({{"row_index", BIGINT()}, {"p", INTEGER()}});
 
   connector::ColumnHandleMap assignments;
-  assignments["row_index"] = std::make_shared<HiveColumnHandle>(
+  assignments["row_index"] = makeColumnHandle(
       "row_index",
-      connector::FileColumnHandle::ColumnType::kRowIndex,
       BIGINT(),
-      BIGINT());
+      BIGINT(),
+      {},
+      connector::FileColumnHandle::ColumnType::kRowIndex);
   assignments["p"] = makeColumnHandle(
       "p",
       INTEGER(),
@@ -6216,11 +6314,12 @@ TEST_F(TableScanTest, rowId) {
   auto vector = makeRowVector({data});
   auto file = writeToFile(vector);
   auto makeRowIdColumnHandle = [&](auto& name) {
-    return std::make_shared<HiveColumnHandle>(
+    return makeColumnHandle(
         name,
-        connector::FileColumnHandle::ColumnType::kRowId,
         rowIdType,
-        rowIdType);
+        rowIdType,
+        {},
+        connector::FileColumnHandle::ColumnType::kRowId);
   };
   {
     SCOPED_TRACE("Preload");
@@ -6331,11 +6430,6 @@ RowTypePtr readRangeType() {
 core::PlanNodePtr makeReadRangeScan(
     common::SubfieldFilters filters,
     const core::TypedExprPtr& remainingFilter) {
-  auto makeHandle = [](const std::string& name,
-                       connector::FileColumnHandle::ColumnType columnType,
-                       const TypePtr& type) {
-    return std::make_shared<HiveColumnHandle>(name, columnType, type, type);
-  };
   return PlanBuilder()
       .startTableScan()
       .outputType(ROW({
@@ -6350,21 +6444,21 @@ core::PlanNodePtr makeReadRangeScan(
               "hive_table",
               ROW({"c0"}, BIGINT())))
       .assignments({
-          {"c0",
-           makeHandle(
-               "c0",
-               connector::FileColumnHandle::ColumnType::kRegular,
-               BIGINT())},
+          {"c0", HiveConnectorTestBase::regularColumn("c0", BIGINT())},
           {"row_index",
-           makeHandle(
+           HiveConnectorTestBase::makeColumnHandle(
                "row_index",
-               connector::FileColumnHandle::ColumnType::kRowIndex,
-               BIGINT())},
+               BIGINT(),
+               BIGINT(),
+               {},
+               connector::FileColumnHandle::ColumnType::kRowIndex)},
           {"read_range",
-           makeHandle(
+           HiveConnectorTestBase::makeColumnHandle(
                "read_range",
-               connector::FileColumnHandle::ColumnType::kReadRange,
-               readRangeType())},
+               readRangeType(),
+               readRangeType(),
+               {},
+               connector::FileColumnHandle::ColumnType::kReadRange)},
       })
       .endTableScan()
       .planNode();
@@ -6475,11 +6569,12 @@ TEST_F(TableScanTest, readRangeColumnMustBeRowOfBigintAndInteger) {
           .assignments({
               {"c0", regularColumn("c0", BIGINT())},
               {"read_range",
-               std::make_shared<HiveColumnHandle>(
+               makeColumnHandle(
                    "read_range",
-                   connector::FileColumnHandle::ColumnType::kReadRange,
                    type,
-                   type)},
+                   type,
+                   {},
+                   connector::FileColumnHandle::ColumnType::kReadRange)},
           })
           .endTableScan()
           .planNode();
@@ -6501,17 +6596,13 @@ TEST_F(TableScanTest, dynamicFilterWithReadRangeColumn) {
   auto buildFile = writeToFile(build);
   connector::ColumnHandleMap assignments{
       {"read_range",
-       std::make_shared<HiveColumnHandle>(
+       makeColumnHandle(
            "read_range",
-           connector::FileColumnHandle::ColumnType::kReadRange,
            readRangeType(),
-           readRangeType())},
-      {"a",
-       std::make_shared<HiveColumnHandle>(
-           "a",
-           connector::FileColumnHandle::ColumnType::kRegular,
-           BIGINT(),
-           BIGINT())},
+           readRangeType(),
+           {},
+           connector::FileColumnHandle::ColumnType::kReadRange)},
+      {"a", regularColumn("a", BIGINT())},
   };
   PlanBuilder builder;
   core::PlanNodeId probeScanId;
@@ -6571,11 +6662,12 @@ TEST_F(TableScanTest, readRangeColumnWithoutDataColumns) {
               ROW({"c0"}, BIGINT())))
           .assignments({
               {"read_range",
-               std::make_shared<HiveColumnHandle>(
+               makeColumnHandle(
                    "read_range",
-                   connector::FileColumnHandle::ColumnType::kReadRange,
                    readRangeType(),
-                   readRangeType())},
+                   readRangeType(),
+                   {},
+                   connector::FileColumnHandle::ColumnType::kReadRange)},
           })
           .endTableScan()
           .planNode();
