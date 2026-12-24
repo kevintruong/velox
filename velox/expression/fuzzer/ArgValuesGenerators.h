@@ -271,8 +271,8 @@ class LevenshteinArgValuesGenerator : public ArgValuesGenerator {
 /// of the generated expression, including all batches evaluated together.
 class RegexArgValuesGenerator : public ArgValuesGenerator {
  public:
-  explicit RegexArgValuesGenerator(uint64_t maxCompiledRegexes)
-      : maxCompiledRegexes_{maxCompiledRegexes} {}
+  /// The cache must accommodate all four patterns in a dynamic pool.
+  explicit RegexArgValuesGenerator(uint64_t maxCompiledRegexes);
 
   std::vector<core::TypedExprPtr> generate(
       const CallableSignature& signature,
@@ -284,9 +284,6 @@ class RegexArgValuesGenerator : public ArgValuesGenerator {
       std::vector<core::TypedExprPtr>& inputs,
       FuzzerGenerator& rng,
       double nullRatio) const override;
-
- private:
-  const uint64_t maxCompiledRegexes_;
 };
 
 } // namespace facebook::velox::fuzzer

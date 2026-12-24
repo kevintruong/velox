@@ -792,6 +792,13 @@ const std::vector<variant>& regexPatterns() {
 }
 } // namespace
 
+RegexArgValuesGenerator::RegexArgValuesGenerator(uint64_t maxCompiledRegexes) {
+  VELOX_CHECK_GE(
+      maxCompiledRegexes,
+      kPatternPoolSize,
+      "Regex cache must fit the pattern pool");
+}
+
 void RegexArgValuesGenerator::constrainLambdaArguments(
     std::vector<core::TypedExprPtr>& inputs,
     FuzzerGenerator& rng,
@@ -829,8 +836,7 @@ std::vector<core::TypedExprPtr> RegexArgValuesGenerator::generate(
     addColumn({"!abc123", "!!!", "éabc", "abc abc", "123", ""});
   }
   auto patterns = regexPatterns();
-  const bool literal =
-      maxCompiledRegexes_ < kPatternPoolSize || coinToss(rng, 0.5);
+  const bool literal = coinToss(rng, 0.5);
   const auto count = literal ? 1 : kPatternPoolSize;
   // Sample without replacement using the fuzzer RNG so replay is independent
   // of the standard library's shuffle implementation.
@@ -845,6 +851,7 @@ std::vector<core::TypedExprPtr> RegexArgValuesGenerator::generate(
     // Both batches sample from the same bounded pool.
     patterns.resize(count);
     if (coinToss(rng, 0.1)) {
+      // An unmatched bracket deliberately triggers a row error under TRY.
       patterns.back() = variant("[");
     }
     addColumn(patterns);
@@ -857,6 +864,7 @@ std::vector<core::TypedExprPtr> RegexArgValuesGenerator::generate(
     }
   }
   if (signature.args.size() == 4) {
+    // Spark positions start at one. Include zero to exercise errors under TRY.
     addColumn(
         coinToss(rng, 0.1) ? std::vector<variant>{0, 1, 2, 4, 10}
                            : std::vector<variant>{1, 2, 4, 10});

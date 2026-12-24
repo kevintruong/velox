@@ -639,13 +639,13 @@ TEST_F(RegexFunctionsTest, generatedPatternsAcrossBatches) {
             .constantArgs = {false, false, false, false}}}) {
     SCOPED_TRACE(signature.toString());
     for (auto limit : std::vector<uint64_t>{
-             0, 1, 2, 3, 4, core::QueryConfig({}).exprMaxCompiledRegexes()}) {
+             4, core::QueryConfig({}).exprMaxCompiledRegexes()}) {
       SCOPED_TRACE(limit);
       setQueryConfig(
           core::QueryConfig::kExprMaxCompiledRegexes, std::to_string(limit));
       velox::fuzzer::RegexArgValuesGenerator generator(
           queryCtx_->queryConfig().exprMaxCompiledRegexes());
-      // Exercise a field whenever the cache can admit at least one pattern.
+      // Exercise the dynamic pool at the minimum and default cache limits.
       std::vector<core::TypedExprPtr> args;
       for (int attempt = 0; attempt < 20; ++attempt) {
         state.reset();
@@ -655,11 +655,11 @@ TEST_F(RegexFunctionsTest, generatedPatternsAcrossBatches) {
         args = generator.generate(signature, options, rng, state);
         ASSERT_EQ(args.size(), signature.args.size());
         ASSERT_NE(args[1], nullptr);
-        if (limit < 4 || args[1]->isFieldAccessKind()) {
+        if (args[1]->isFieldAccessKind()) {
           break;
         }
       }
-      ASSERT_EQ(args[1]->isFieldAccessKind(), limit >= 4);
+      ASSERT_TRUE(args[1]->isFieldAccessKind());
       // Isolate cache behavior from subject, position and replacement errors.
       args[0] = std::make_shared<core::FieldAccessTypedExpr>(VARCHAR(), "c0");
       if (args.size() >= 3) {
@@ -672,10 +672,9 @@ TEST_F(RegexFunctionsTest, generatedPatternsAcrossBatches) {
       }
       const auto field =
           std::dynamic_pointer_cast<const core::FieldAccessTypedExpr>(args[1]);
-      const auto patternColumn = field
-          ? ROW(state.inputRowNames_, state.inputRowTypes_)
-                ->getChildIdx(field->name())
-          : 0;
+      ASSERT_NE(field, nullptr);
+      const auto patternColumn = ROW(state.inputRowNames_, state.inputRowTypes_)
+                                     ->getChildIdx(field->name());
       const auto call = std::make_shared<core::CallTypedExpr>(
           signature.returnType, std::move(args), signature.name);
       const auto tryCall = std::make_shared<core::CallTypedExpr>(
@@ -698,31 +697,27 @@ TEST_F(RegexFunctionsTest, generatedPatternsAcrossBatches) {
             base.back() = makeFlatVector<StringView>(
                 kSize, [](auto) { return "abc"_sv; });
           }
-          if (limit >= 4 && i == patternColumn) {
+          if (i == patternColumn) {
             // Mask a pattern independently of the common dictionary nulls.
             base.back()->setNull(kSize - 1, true);
           }
           encoded.push_back(wrap(base.back()));
         }
-        if (limit >= 4) {
-          auto* patterns = base.at(patternColumn)->as<FlatVector<StringView>>();
-          ASSERT_NE(patterns, nullptr);
-          for (vector_size_t row = 0; row < kSize - 1; ++row) {
-            // Keep this two-batch control valid even for an error-injection
-            // pool.
-            if (patterns->valueAt(row).str() == "[") {
-              patterns->set(row, StringView("z"));
-            }
-            keys.insert(prepareRegexpReplacePattern(patterns->valueAt(row)));
+        auto* patterns = base.at(patternColumn)->as<FlatVector<StringView>>();
+        ASSERT_NE(patterns, nullptr);
+        for (vector_size_t row = 0; row < kSize - 1; ++row) {
+          // Keep this two-batch control valid even for an error-injection
+          // pool.
+          if (patterns->valueAt(row).str() == "[") {
+            patterns->set(row, StringView("z"));
           }
+          keys.insert(prepareRegexpReplacePattern(patterns->valueAt(row)));
         }
         // The reference call has a fresh cache and no TRY. Any error masked
         // by TRY in a later batch would produce an unexpected null.
         const auto expected =
             wrap(evaluate(call, makeRowVector(state.inputRowNames_, base)));
-        if (limit >= 4) {
-          ASSERT_TRUE(expected->isNullAt(0));
-        }
+        ASSERT_TRUE(expected->isNullAt(0));
         const auto input = makeRowVector(state.inputRowNames_, encoded);
         const auto flat =
             std::static_pointer_cast<RowVector>(BaseVector::copy(*input));
@@ -730,19 +725,17 @@ TEST_F(RegexFunctionsTest, generatedPatternsAcrossBatches) {
         assertEqualVectors(expected, evaluate(common, input));
         assertEqualVectors(expected, evaluate(simplified, flat));
 
-        if (limit >= 4) {
-          encoded[patternColumn] = wrapInLazyDictionary(encoded[patternColumn]);
-          assertEqualVectors(
-              expected,
-              evaluate(common, makeRowVector(state.inputRowNames_, encoded)));
-          base[patternColumn] =
-              BaseVector::wrapInConstant(kSize, 0, base[patternColumn]);
-          const auto constant = makeRowVector(state.inputRowNames_, base);
-          assertEqualVectors(
-              evaluate(unguarded, constant), evaluate(simplified, constant));
-        }
+        encoded[patternColumn] = wrapInLazyDictionary(encoded[patternColumn]);
+        assertEqualVectors(
+            expected,
+            evaluate(common, makeRowVector(state.inputRowNames_, encoded)));
+        base[patternColumn] =
+            BaseVector::wrapInConstant(kSize, 0, base[patternColumn]);
+        const auto constant = makeRowVector(state.inputRowNames_, base);
+        assertEqualVectors(
+            evaluate(unguarded, constant), evaluate(simplified, constant));
       }
-      EXPECT_EQ(keys.size(), limit >= 4 ? 4 : 0);
+      EXPECT_EQ(keys.size(), 4);
     }
   }
 }

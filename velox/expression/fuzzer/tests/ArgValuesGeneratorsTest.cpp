@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <unordered_set>
 
+#include "velox/common/base/tests/GTestUtils.h"
 #include "velox/core/Expressions.h"
 #include "velox/core/QueryConfig.h"
 #include "velox/expression/fuzzer/ArgValuesGenerators.h"
@@ -126,6 +127,14 @@ TEST(ArgValuesGeneratorsTest, levenshtein) {
   }
 }
 
+TEST(ArgValuesGeneratorsTest, regexCacheTooSmall) {
+  for (uint64_t limit = 0; limit < 4; ++limit) {
+    VELOX_ASSERT_THROW(
+        RegexArgValuesGenerator(limit),
+        "Regex cache must fit the pattern pool");
+  }
+}
+
 TEST(ArgValuesGeneratorsTest, regex) {
   VectorFuzzer::Options options;
   options.nullRatio = 0;
@@ -143,7 +152,7 @@ TEST(ArgValuesGeneratorsTest, regex) {
         .constantArgs = std::vector<bool>(args.size(), false),
     };
     for (auto limit : std::vector<uint64_t>{
-             0, 1, 2, 3, 4, core::QueryConfig({}).exprMaxCompiledRegexes()}) {
+             4, core::QueryConfig({}).exprMaxCompiledRegexes()}) {
       SCOPED_TRACE(limit);
       RegexArgValuesGenerator generator(limit);
       bool sawLiteral = false;
@@ -222,13 +231,21 @@ TEST(ArgValuesGeneratorsTest, regex) {
         EXPECT_EQ(state.customInputGenerators_.size(), column);
       }
       EXPECT_TRUE(sawLiteral);
-      EXPECT_EQ(sawColumn, limit >= 4);
+      EXPECT_TRUE(sawColumn);
       EXPECT_TRUE(delegatedSubject);
       EXPECT_EQ(delegatedReplacement, args.size() >= 3);
 
       options.nullRatio = 1;
-      state.reset();
-      generator.generate(signature, options, rng, state);
+      bool checkedPattern = false;
+      for (int attempt = 0; attempt < 20; ++attempt) {
+        state.reset();
+        if (generator.generate(signature, options, rng, state)[1]
+                ->isFieldAccessKind()) {
+          checkedPattern = true;
+          break;
+        }
+      }
+      ASSERT_TRUE(checkedPattern);
       for (const auto& source : state.customInputGenerators_) {
         EXPECT_TRUE(source->generate().isNull());
       }
