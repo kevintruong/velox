@@ -329,6 +329,36 @@ TEST_F(ExpressionFuzzerUnitTest, likeConstants) {
   }
 }
 
+TEST_F(ExpressionFuzzerUnitTest, likeDynamicNullRatio) {
+  const CallableSignature signature{
+      "like", {VARCHAR(), VARCHAR(), VARCHAR()}, false, BOOLEAN(), {}};
+  auto options = vectorfuzzer->getOptions();
+  options.nullRatio = 0.2;
+  LikeArgValuesGenerator generator(4);
+  FuzzerGenerator rng(7824);
+  for (int attempt = 0; attempt < 50; ++attempt) {
+    ExpressionFuzzerState state(rng, 1);
+    const auto args = generator.generate(signature, options, rng, state);
+    if (args[1]->isConstantKind() || args[2]->isConstantKind()) {
+      continue;
+    }
+    ASSERT_EQ(state.customInputGenerators_.size(), 2);
+    for (const auto& source : state.customInputGenerators_) {
+      ASSERT_NE(source, nullptr);
+      // Two independent null checks would produce 36% instead of 20%.
+      constexpr int kSamples = 4096;
+      int nulls = 0;
+      for (int i = 0; i < kSamples; ++i) {
+        nulls += source->generate().isNull();
+      }
+      EXPECT_NEAR(
+          static_cast<double>(nulls) / kSamples, options.nullRatio, 0.05);
+    }
+    return;
+  }
+  FAIL() << "Expected dynamic LIKE pattern and escape columns";
+}
+
 TEST_F(ExpressionFuzzerUnitTest, likeDynamicEscapeCoverage) {
   const CallableSignature signature{
       "like", {VARCHAR(), VARCHAR(), VARCHAR()}, false, BOOLEAN(), {}};
@@ -621,6 +651,59 @@ TEST_F(ExpressionFuzzerUnitTest, exprBank) {
     testLevelOfNesting(5);
     testLevelOfNesting(2);
     testLevelOfNesting(1);
+  }
+}
+
+TEST_F(ExpressionFuzzerUnitTest, regexLambdaDispatch) {
+  ExpressionFuzzer::Options options;
+  options.enableComplexTypes = true;
+  options.maxLevelOfNesting = 1;
+  auto generator = std::make_shared<RegexArgValuesGenerator>(100);
+  for (bool replace : {false, true}) {
+    auto outer = exec::FunctionSignatureBuilder()
+                     .returnType("boolean")
+                     .argumentType(
+                         replace ? "function(varchar,varchar,varchar,varchar)"
+                                 : "function(varchar,varchar,integer)")
+                     .build();
+    exec::FunctionSignatureBuilder innerBuilder;
+    innerBuilder.returnType(replace ? "varchar" : "integer")
+        .argumentType("varchar")
+        .argumentType("varchar");
+    if (replace) {
+      innerBuilder.argumentType("varchar");
+    }
+    auto inner = innerBuilder.build();
+    const std::string name = replace ? "regexp_replace" : "regexp_instr";
+    for (bool useRegex : {false, true}) {
+      const std::string candidate = useRegex ? name : "plain";
+      SCOPED_TRACE(candidate);
+      FunctionSignatureMap signatures{
+          {"outer", {outer.get()}}, {candidate, {inner.get()}}};
+      ExpressionFuzzer fuzzer{
+          signatures, 0, vectorfuzzer, options, {}, {{name, generator}}};
+      auto data = fuzzer.fuzzExpressions(ROW({"out"}, {BOOLEAN()}));
+      auto call = std::dynamic_pointer_cast<const core::CallTypedExpr>(
+          data.expressions.at(0));
+      ASSERT_NE(call, nullptr);
+      ASSERT_EQ(call->name(), "outer");
+      auto lambda = std::dynamic_pointer_cast<const core::LambdaTypedExpr>(
+          call->inputs().at(0));
+      ASSERT_NE(lambda, nullptr);
+      auto body =
+          std::dynamic_pointer_cast<const core::CallTypedExpr>(lambda->body());
+      ASSERT_NE(body, nullptr);
+      ASSERT_EQ(body->name(), candidate);
+      EXPECT_TRUE(body->inputs().at(0)->isFieldAccessKind());
+      if (useRegex) {
+        EXPECT_TRUE(body->inputs().at(1)->isConstantKind());
+      } else {
+        EXPECT_TRUE(body->inputs().at(1)->isFieldAccessKind());
+      }
+      if (replace) {
+        EXPECT_TRUE(body->inputs().at(2)->isFieldAccessKind());
+      }
+    }
   }
 }
 
