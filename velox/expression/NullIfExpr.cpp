@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 #include "velox/expression/NullIfExpr.h"
+#include "velox/core/ExprCompilationContext.h"
 #include "velox/expression/ExprConstants.h"
 #include "velox/expression/OrdinaryEquality.h"
 
@@ -30,6 +31,8 @@ NullIfExpr::NullIfExpr(
           expression::kNullIf,
           /*supportsFlatNoNullsFastPath=*/false,
           trackCpuUsage),
+      ordinaryEqualityMode_(
+          core::ExprCompilationContext::current().ordinaryEqualityMode),
       castExpr_(std::move(castExpr)),
       needsCastA_(
           castExpr_ && !inputs_[0]->type()->equivalent(*castExpr_->type())),
@@ -107,7 +110,8 @@ void NullIfExpr::evalSpecialForm(
 
   bool anyEqual = false;
   compareRows.applyToSelected([&](auto row) {
-    if (detail::ordinaryEqualityIsTrue(*compareA, *compareB, row)) {
+    if (detail::ordinaryEqualityIsTrue(
+            *compareA, *compareB, row, ordinaryEqualityMode_)) {
       nonNullRows->setValid(row, false);
       anyEqual = true;
     }
@@ -148,6 +152,12 @@ ExprPtr NullIfExpr::create(
   // pre-evaluated vectors. We use CastCallToSpecialForm to get proper hooks.
   std::shared_ptr<CastExpr> castExpr;
   if (*inputs[0]->type() != *commonType || *inputs[1]->type() != *commonType) {
+    // This cast path uses Presto hooks. A different equality rule alone
+    // cannot establish compatible coercion or error semantics.
+    VELOX_USER_CHECK(
+        core::ExprCompilationContext::current().ordinaryEqualityMode ==
+            CompareFlags::NullHandlingMode::kNullAsIndeterminate,
+        "NULLIF requires same-type operands for null-as-value equality");
     CastCallToSpecialForm castFactory;
     std::vector<ExprPtr> castInputs = {inputs[0]};
     castExpr =

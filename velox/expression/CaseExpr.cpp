@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 #include "velox/expression/CaseExpr.h"
+#include "velox/core/ExprCompilationContext.h"
 #include "velox/expression/ExprConstants.h"
 #include "velox/expression/OrdinaryEquality.h"
 #include "velox/type/TypeCoercer.h"
@@ -31,7 +32,9 @@ CaseExpr::CaseExpr(
           inputs,
           expression::kCase,
           /*hasSubject=*/true,
-          inputsSupportFlatNoNullsFastPath) {
+          inputsSupportFlatNoNullsFastPath),
+      ordinaryEqualityMode_(
+          core::ExprCompilationContext::current().ordinaryEqualityMode) {
   VELOX_CHECK_GE(
       inputs_.size(),
       3,
@@ -76,7 +79,9 @@ void CaseExpr::evalCondition(
   auto* matches = result->asFlatVector<bool>();
   context.applyToSelectedNoThrow(*eqRows, [&](vector_size_t row) {
     matches->set(
-        row, detail::ordinaryEqualityIsTrue(*subject, *whenVector, row));
+        row,
+        detail::ordinaryEqualityIsTrue(
+            *subject, *whenVector, row, ordinaryEqualityMode_));
   });
 }
 
