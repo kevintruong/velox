@@ -22,6 +22,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "velox/core/QueryConfig.h"
 #include "velox/exec/fuzzer/ReferenceQueryRunner.h"
 #include "velox/expression/fuzzer/ArgValuesGenerators.h"
 #include "velox/expression/fuzzer/FuzzerRunner.h"
@@ -49,6 +50,7 @@ DEFINE_int64(
 using facebook::velox::fuzzer::ArgValuesGenerator;
 using facebook::velox::fuzzer::FuzzerRunner;
 using facebook::velox::fuzzer::LevenshteinArgValuesGenerator;
+using facebook::velox::fuzzer::RegexArgValuesGenerator;
 
 int main(int argc, char** argv) {
   facebook::velox::functions::sparksql::registerFunctions("");
@@ -65,10 +67,6 @@ int main(int argc, char** argv) {
   // rlike, md5 and upper
   std::unordered_set<std::string> skipFunctions = {
       "regexp_extract",
-      // https://github.com/facebookincubator/velox/issues/8438
-      "regexp_replace",
-      // https://github.com/facebookincubator/velox/issues/17697
-      "regexp_instr",
       "rlike",
       "chr",
       "replace",
@@ -79,10 +77,28 @@ int main(int argc, char** argv) {
       // from_unixtime throws VeloxRuntimeError when the timestamp is out of the
       // supported range.
       "from_unixtime",
-      // timestamp_millis(bigint) can generate timestamps out of the supported
-      // range that make other functions throw VeloxRuntimeErrors.
-      "timestamp_millis(bigint) -> timestamp",
-      "size",
+      // Aliases run the same code as the functions they alias.
+      "cardinality",
+      "ceiling",
+      "char",
+      "char_length",
+      "character_length",
+      "date_diff",
+      "dateadd",
+      "getbit",
+      "lcase",
+      "len",
+      "mod",
+      "negative",
+      "position",
+      "pow",
+      "reduce",
+      "regexp",
+      "regexp_like",
+      "sha",
+      "signum",
+      "substr",
+      "ucase",
   };
 
   // Required by spark_partition_id function.
@@ -133,9 +149,14 @@ int main(int argc, char** argv) {
           {"try_make_timestamp_ntz",
            std::make_shared<MakeTimestampArgTypesGenerator>()}};
 
+  auto regexGenerator = std::make_shared<RegexArgValuesGenerator>(
+      facebook::velox::core::QueryConfig(queryConfigs)
+          .exprMaxCompiledRegexes());
   std::unordered_map<std::string, std::shared_ptr<ArgValuesGenerator>>
       argValuesGenerators = {
-          {"levenshtein", std::make_shared<LevenshteinArgValuesGenerator>()}};
+          {"levenshtein", std::make_shared<LevenshteinArgValuesGenerator>()},
+          {"regexp_instr", regexGenerator},
+          {"regexp_replace", regexGenerator}};
 
   std::shared_ptr<ReferenceQueryRunner> referenceQueryRunner{nullptr};
   return FuzzerRunner::run(
