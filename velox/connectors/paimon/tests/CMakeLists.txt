@@ -53,6 +53,21 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
     GTest::gmock
   )
 
+  add_executable(velox_paimon_java_test PaimonJavaTest.cpp)
+  add_test(velox_paimon_java_test velox_paimon_java_test)
+  target_link_libraries(velox_paimon_java_test velox_paimon_java GTest::gtest GTest::gtest_main)
+
+  add_executable(velox_paimon_bloom_filter64_test PaimonBloomFilter64Test.cpp)
+  add_test(velox_paimon_bloom_filter64_test velox_paimon_bloom_filter64_test)
+  target_link_libraries(
+    velox_paimon_bloom_filter64_test
+    velox_paimon_bloom_filter64
+    Folly::folly
+    fmt::fmt
+    GTest::gtest
+    GTest::gtest_main
+  )
+
   add_executable(velox_paimon_table_handle_test PaimonTableHandleTest.cpp)
   add_test(velox_paimon_table_handle_test velox_paimon_table_handle_test)
   target_link_libraries(
@@ -62,6 +77,16 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
     velox_hive_connector
     GTest::gtest
     GTest::gtest_main
+  )
+
+  add_executable(velox_paimon_schema_evolution_test PaimonSchemaEvolutionTest.cpp)
+  add_test(velox_paimon_schema_evolution_test velox_paimon_schema_evolution_test)
+  target_link_libraries(
+    velox_paimon_schema_evolution_test
+    velox_paimon_connector
+    GTest::gtest
+    GTest::gtest_main
+    GTest::gmock
   )
 
   add_executable(
@@ -200,6 +225,35 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
       GTest::gmock
     )
   endif()
+
+  add_executable(
+    velox_paimon_file_index_test
+    PaimonBitmapIndexTest.cpp
+    PaimonBloomFilterIndexTest.cpp
+    PaimonBsiIndexTest.cpp
+    PaimonRangeBitmapIndexTest.cpp
+    PaimonRowKeysTest.cpp
+  )
+  add_test(velox_paimon_file_index_test velox_paimon_file_index_test)
+  target_link_libraries(
+    velox_paimon_file_index_test
+    velox_paimon_file_index
+    velox_vector_test_lib
+    GTest::gtest
+    GTest::gtest_main
+    GTest::gmock
+  )
+
+  add_executable(velox_paimon_file_index_writer_test PaimonFileIndexWriterTest.cpp)
+  add_test(velox_paimon_file_index_writer_test velox_paimon_file_index_writer_test)
+  target_link_libraries(
+    velox_paimon_file_index_writer_test
+    velox_paimon_connector
+    velox_vector_test_lib
+    GTest::gtest
+    GTest::gtest_main
+    GTest::gmock
+  )
 
   add_executable(velox_paimon_split_test PaimonConnectorSplitTest.cpp)
   add_test(velox_paimon_split_test velox_paimon_split_test)

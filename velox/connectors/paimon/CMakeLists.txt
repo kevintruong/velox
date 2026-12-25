@@ -35,6 +35,12 @@ velox_add_library(velox_paimon_table_options PaimonTableOptions.cpp HEADERS Paim
 
 velox_link_libraries(velox_paimon_table_options velox_exception Folly::folly fmt::fmt)
 
+velox_add_library(velox_paimon_java PaimonJava.cpp HEADERS PaimonJava.h)
+
+velox_link_libraries(velox_paimon_java velox_functions_utf8_utils velox_exception Folly::folly)
+
+velox_add_library(velox_paimon_bloom_filter64 PaimonBloomFilter64.cpp HEADERS PaimonBloomFilter64.h)
+
 velox_add_library(
   velox_paimon_table_handle
   PaimonMergeEngine.cpp
@@ -77,6 +83,7 @@ velox_add_library(velox_paimon_commit_message PaimonCommitMessage.cpp HEADERS Pa
 velox_link_libraries(
   velox_paimon_commit_message
   velox_paimon_binary_row
+  velox_paimon_java
   velox_paimon_split
   velox_exception
 )
@@ -96,6 +103,7 @@ velox_link_libraries(
   velox_paimon_bucket_function
   velox_paimon_chars
   velox_paimon_binary_row
+  velox_paimon_table_options
   velox_hive_hash
   velox_core
   velox_vector
@@ -142,6 +150,7 @@ velox_link_libraries(
   velox_paimon_insert_table_handle
   velox_paimon_binary_row
   velox_paimon_bucket_function
+  velox_paimon_java
   velox_paimon_special_fields
   velox_paimon_table_options
   velox_common_compression
@@ -197,14 +206,46 @@ velox_link_libraries(
 )
 
 velox_add_library(
+  velox_paimon_file_index
+  PaimonBitmapIndex.cpp
+  PaimonBloomFilterIndex.cpp
+  PaimonBsiIndex.cpp
+  PaimonColumnIndex.cpp
+  PaimonRangeBitmapIndex.cpp
+  PaimonRowKeys.cpp
+  HEADERS
+  PaimonBitmapIndex.h
+  PaimonBloomFilterIndex.h
+  PaimonBsiIndex.h
+  PaimonColumnIndex.h
+  PaimonRangeBitmapIndex.h
+  PaimonRowKeys.h
+)
+
+velox_link_libraries(
+  velox_paimon_file_index
+  velox_paimon_bloom_filter64
+  velox_paimon_insert_table_handle
+  velox_paimon_java
+  velox_paimon_merge_function
+  velox_common_base
+  velox_memory
+  velox_vector
+  velox_exception
+  Folly::folly
+)
+
+velox_add_library(
   velox_paimon_connector
   PaimonConnector.cpp
   PaimonDataSink.cpp
   PaimonDataSource.cpp
   PaimonDeletionVectorReader.cpp
   PaimonFieldMergeSplitReader.cpp
+  PaimonFileIndexWriter.cpp
   PaimonMergeSplitReader.cpp
   PaimonMergeStream.cpp
+  PaimonSchemaEvolution.cpp
   PaimonSplitReader.cpp
   HEADERS
   PaimonConfig.h
@@ -213,8 +254,10 @@ velox_add_library(
   PaimonDataSource.h
   PaimonDeletionVectorReader.h
   PaimonFieldMergeSplitReader.h
+  PaimonFileIndexWriter.h
   PaimonMergeSplitReader.h
   PaimonMergeStream.h
+  PaimonSchemaEvolution.h
   PaimonSplitReader.h
 )
 
@@ -223,7 +266,9 @@ velox_link_libraries(
   velox_paimon_bucket_function
   velox_paimon_chars
   velox_paimon_commit_message
+  velox_paimon_file_index
   velox_paimon_insert_table_handle
+  velox_paimon_java
   velox_paimon_merge_function
   velox_paimon_split
   velox_paimon_table_handle
@@ -234,6 +279,7 @@ velox_link_libraries(
   velox_dwio_common
   velox_casts
   velox_time
+  velox_functions_utf8_utils
   Boost::headers
 )
 
