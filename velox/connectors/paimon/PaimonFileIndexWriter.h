@@ -17,11 +17,11 @@
 
 #include <memory>
 #include <optional>
-#include <span>
 #include <string>
 #include <vector>
 
 #include "velox/common/memory/MemoryPool.h"
+#include "velox/connectors/paimon/PaimonColumnIndex.h"
 #include "velox/connectors/paimon/PaimonInsertTableHandle.h"
 #include "velox/vector/ComplexVector.h"
 #include "velox/vector/DecodedVector.h"
@@ -29,10 +29,10 @@
 namespace facebook::velox::connector::paimon {
 
 /// Writes the file indexes of a data file of a Paimon table as Paimon Java's
-/// DataFileIndexWriter does: the bloom filters and bitmap indexes that
-/// PaimonInsertTableHandle::WriteOptions::fileIndexes asks for, of the values
-/// of columns and of the values of keys of map columns, in Paimon Java's
-/// FileIndexFormat.
+/// DataFileIndexWriter does: the bloom filter, bitmap, bsi and range-bitmap
+/// indexes that PaimonInsertTableHandle::WriteOptions::fileIndexes asks for,
+/// of the values of columns and of the values of keys of map columns, in
+/// Paimon Java's FileIndexFormat.
 ///
 /// Each index has the bytes that Paimon Java writes for it. The format lists
 /// the indexes in the order of WriteOptions::fileIndexes, where Paimon Java
@@ -56,31 +56,6 @@ class PaimonFileIndexWriter {
   std::string serialize();
 
  private:
-  // Index of the values of a column, or of a key of a map column.
-  class ColumnIndex {
-   public:
-    virtual ~ColumnIndex() = default;
-
-    // Adds the values of 'rows' of 'values', in order, after the values it
-    // added before. A row of kNullRow adds a null: an index of a map key takes
-    // it for a null map, or a map without the key, which has no row in the map
-    // values.
-    virtual void add(
-        const DecodedVector& values,
-        std::span<const vector_size_t> rows) = 0;
-
-    // Returns the index of the values added, as Paimon Java's FileIndexWriter
-    // of its type serializes it.
-    virtual std::string serialize() = 0;
-  };
-
-  // Bloom filter of the hashes of the values, as Paimon Java's
-  // BloomFilterFileIndex writes it.
-  class BloomFilterIndex;
-
-  // The rows of each value, as Paimon Java's BitmapFileIndex writes them.
-  class BitmapIndex;
-
   // An index and what it is of.
   struct IndexColumn {
     // Channel of the column of the values.
@@ -94,10 +69,12 @@ class PaimonFileIndexWriter {
     // 'column[key]'.
     std::string name{};
 
-    // Type of the index in the format: 'bloom-filter' or 'bitmap'.
+    // Type of the index in the format: 'bloom-filter', 'bitmap', 'bsi' or
+    // 'range-bitmap'.
     std::string type{};
 
-    std::unique_ptr<ColumnIndex> index{};
+    // The index of the values.
+    std::unique_ptr<PaimonColumnIndex> index{};
   };
 
   // The indexes, in the order of WriteOptions::fileIndexes: those of a column,
