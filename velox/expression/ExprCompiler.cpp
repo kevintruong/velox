@@ -36,11 +36,6 @@ namespace {
 using core::ITypedExpr;
 using core::TypedExprPtr;
 
-// Constant folding recursively compiles a temporary ExprSet on this thread.
-// A change since entry records a dependency even if the final tree contains
-// only literals. Track native forms after rewriting, independent of SQL names.
-thread_local uint64_t ordinaryEqualityUses = 0;
-
 /// Parses a comma-separated list of function names that should turn on CPU
 /// tracking.
 std::unordered_set<std::string> fetchCallExprNamesForCpuTracking(
@@ -496,12 +491,23 @@ ExprPtr compileRewrittenExpression(
     }
   }
 
+  auto dependency = core::OrdinaryEqualityDependency::kIndependent;
   if (result->isSpecialForm() &&
       (result->specialFormKind() == SpecialFormKind::kCase ||
        result->specialFormKind() == SpecialFormKind::kNullIf)) {
-    ++ordinaryEqualityUses;
+    dependency =
+        core::ordinaryEqualityDependency(ctx.queryCtx->ordinaryEqualityMode());
+  } else if (expr->isConstantKind()) {
+    dependency =
+        expr->asUnchecked<core::ConstantTypedExpr>()->equalityDependency();
+    VELOX_USER_CHECK(
+        dependency == core::OrdinaryEqualityDependency::kIndependent ||
+            dependency ==
+                core::ordinaryEqualityDependency(
+                    ctx.queryCtx->ordinaryEqualityMode()),
+        "Incompatible ordinary equality binding for folded constant");
   }
-  result->computeMetadata();
+  result->computeMetadata(dependency);
   scope->visited[expr.get()] = result;
   return result;
 }
@@ -551,7 +557,6 @@ std::vector<std::shared_ptr<Expr>> compileExpressions(
     core::ExecCtx* execCtx,
     ExprSet* exprSet,
     bool enableConstantFolding) {
-  const auto priorEqualityUses = ordinaryEqualityUses;
   const core::ExprCompilationContext::Scope compilationContextScope(
       {.driverUniqueId = execCtx->driverUniqueId(),
        .ordinaryEqualityMode =
@@ -573,9 +578,6 @@ std::vector<std::shared_ptr<Expr>> compileExpressions(
 
   for (auto& source : sources) {
     exprs.push_back(compileExpression(source, &scope, ctx));
-  }
-  if (ordinaryEqualityUses != priorEqualityUses) {
-    exprSet->markUsesOrdinaryEquality();
   }
   return exprs;
 }

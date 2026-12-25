@@ -142,11 +142,15 @@ Presto behavior but fail explicit validation. Copying registries leaves
 the destination's choice unchanged. In null-as-value mode, NULLIF requires
 both inputs to already have their common type.
 
-An ExprSet compiled from these forms checks the binding before evaluation,
-even if compilation folded every comparison. If an external optimizer or
-cache supplies a literal instead of the original tree, the caller must
-preserve and validate its origin or recompile the original expression.
-An untagged folded result cannot establish compatibility on its own.
+Velox retains the binding on folded constants and expressions that use
+them. A literal with the same value remains independent. Before writing
+results, an ExprSet checks only the requested range. Direct evaluation
+also checks the selected expression. An incompatible binding requires
+recompilation from the original expression.
+
+An external optimizer or cache that replaces a comparison with a plain
+literal must preserve and validate its origin separately. A literal alone
+cannot establish compatibility.
 
 Compilation
 ^^^^^^^^^^^

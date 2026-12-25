@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <folly/ScopeGuard.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <array>
@@ -22,6 +23,8 @@
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/core/Expressions.h"
 #include "velox/expression/Expr.h"
+#include "velox/expression/ExprOptimizer.h"
+#include "velox/expression/ExprRewriteRegistry.h"
 #include "velox/functions/prestosql/registration/RegistrationFunctions.h"
 #include "velox/parse/ExpressionsParser.h"
 #include "velox/parse/TypeResolver.h"
@@ -359,6 +362,190 @@ TEST_F(NullIfExprTest, foldedCaseRetainsEqualityBinding) {
   EvalCtx other(execCtx_.get(), &literal, input.get());
   literal.eval(SelectivityVector(1), other, results);
   EXPECT_TRUE(results[0]->as<SimpleVector<bool>>()->valueAt(0));
+}
+
+TEST_F(NullIfExprTest, discardedCompilationDoesNotBindLiteral) {
+  auto query =
+      core::QueryCtx::Builder()
+          .ordinaryEqualityMode(CompareFlags::NullHandlingMode::kNullAsValue)
+          .build();
+  core::ExecCtx spark(pool(), query.get());
+  auto yes = std::make_shared<core::ConstantTypedExpr>(BOOLEAN(), true);
+  auto field = std::make_shared<core::FieldAccessTypedExpr>(BOOLEAN(), "x");
+  auto outer =
+      std::make_shared<core::CallTypedExpr>(BOOLEAN(), "if", yes, yes, field);
+  auto input = makeRowVector({"x"}, {makeFlatVector<bool>({false})});
+  auto& registry = expression::ExprRewriteRegistry::instance();
+  // Run this rewrite before the built-in IF simplification.
+  registry.clear();
+  const auto cleanUp = folly::makeGuard([&] { registry.clear(); });
+  bool visited = false;
+  registry.registerRewrite(
+      [&](const core::TypedExprPtr& expr) -> core::TypedExprPtr {
+        if (!expr->isCallKind() ||
+            expr->asUnchecked<core::CallTypedExpr>()->name() != "if") {
+          return nullptr;
+        }
+        visited = true;
+        auto comparison =
+            std::make_shared<core::NullIfTypedExpr>(yes, yes, BOOLEAN());
+        ExprSet discarded({comparison}, &spark, false);
+        return yes;
+      });
+  ExprSet set({outer}, &spark);
+  ASSERT_TRUE(visited);
+  EvalCtx context(execCtx_.get(), &set, input.get());
+  std::vector<VectorPtr> results;
+  set.eval(SelectivityVector(1), context, results);
+  EXPECT_TRUE(results[0]->as<SimpleVector<bool>>()->valueAt(0));
+}
+
+TEST_F(NullIfExprTest, equalityOnlyForRequestedRoots) {
+  auto query =
+      core::QueryCtx::Builder()
+          .ordinaryEqualityMode(CompareFlags::NullHandlingMode::kNullAsValue)
+          .build();
+  core::ExecCtx spark(pool(), query.get());
+  auto array = makeArrayVectorFromJson<int32_t>({"[1, null]"});
+  auto input = makeRowVector({array});
+  auto value = std::make_shared<core::ConstantTypedExpr>(array);
+  auto yes = std::make_shared<core::ConstantTypedExpr>(BOOLEAN(), true);
+  auto simpleCase = std::make_shared<core::CallTypedExpr>(
+      BOOLEAN(),
+      "case",
+      value,
+      value,
+      yes,
+      std::make_shared<core::ConstantTypedExpr>(BOOLEAN(), false));
+  // Both roots become TRUE. Sharing their constants must not erase provenance.
+  for (bool literalFirst : {false, true}) {
+    std::vector<core::TypedExprPtr> roots{yes, simpleCase};
+    if (!literalFirst) {
+      std::swap(roots[0], roots[1]);
+    }
+    ExprSet regular(roots, &spark);
+    ASSERT_TRUE(regular.expr(0)->isConstant());
+    ASSERT_TRUE(regular.expr(1)->isConstant());
+    ExprSetSimplified simplified(roots, &spark);
+    for (ExprSet* set : std::array<ExprSet*, 2>{&regular, &simplified}) {
+      EvalCtx context(execCtx_.get(), set, input.get());
+      std::vector<VectorPtr> results;
+      SelectivityVector rows(1);
+      VELOX_ASSERT_USER_THROW(
+          set->eval(rows, context, results), "Incompatible ordinary equality");
+      EXPECT_TRUE(results.empty());
+      const int literal = literalFirst ? 0 : 1;
+      set->eval(literal, literal + 1, true, rows, context, results);
+      EXPECT_TRUE(results[literal]->as<SimpleVector<bool>>()->valueAt(0));
+      const int comparison = 1 - literal;
+      VELOX_ASSERT_USER_THROW(
+          set->eval(comparison, comparison + 1, true, rows, context, results),
+          "Incompatible ordinary equality");
+    }
+  }
+}
+
+TEST_F(NullIfExprTest, directEqualityEvaluation) {
+  auto query =
+      core::QueryCtx::Builder()
+          .ordinaryEqualityMode(CompareFlags::NullHandlingMode::kNullAsValue)
+          .build();
+  core::ExecCtx spark(pool(), query.get());
+  auto array = makeArrayVectorFromJson<int32_t>({"[1, null]"});
+  auto input = makeRowVector({"a"}, {array});
+  auto c = std::make_shared<core::ConstantTypedExpr>(array);
+  auto field = std::make_shared<core::FieldAccessTypedExpr>(array->type(), "a");
+  auto folded = std::make_shared<core::NullIfTypedExpr>(c, c, array->type());
+  auto live = std::make_shared<core::NullIfTypedExpr>(field, c, array->type());
+  ExprSet set({folded, live}, &spark);
+  EvalCtx context(execCtx_.get(), &set, input.get());
+  SelectivityVector rows(1);
+  for (auto& root : set.exprs()) {
+    VectorPtr result;
+    VELOX_ASSERT_USER_THROW(
+        root->eval(rows, context, result), "Incompatible ordinary equality");
+    VELOX_ASSERT_USER_THROW(
+        root->evalSimplified(rows, context, result),
+        "Incompatible ordinary equality");
+    EXPECT_EQ(result, nullptr);
+  }
+}
+
+TEST_F(NullIfExprTest, retainedFoldRequiresOriginalBinding) {
+  auto query =
+      core::QueryCtx::Builder()
+          .ordinaryEqualityMode(CompareFlags::NullHandlingMode::kNullAsValue)
+          .build();
+  core::ExecCtx spark(pool(), query.get());
+  auto value = std::make_shared<core::ConstantTypedExpr>(
+      makeArrayVectorFromJson<int32_t>({"[1, null]"}));
+  auto yes = std::make_shared<core::ConstantTypedExpr>(BOOLEAN(), true);
+  auto no = std::make_shared<core::ConstantTypedExpr>(BOOLEAN(), false);
+  auto match = std::make_shared<core::CallTypedExpr>(
+      BOOLEAN(), "case", value, value, yes, no);
+  auto parent =
+      std::make_shared<core::CallTypedExpr>(BOOLEAN(), "if", match, yes, no);
+  auto folded = expression::optimize(parent, query.get(), pool());
+  ASSERT_TRUE(folded->isConstantKind());
+  VELOX_ASSERT_USER_THROW(
+      ExprSet({folded}, execCtx_.get(), false),
+      "Incompatible ordinary equality");
+
+  auto field = std::make_shared<core::FieldAccessTypedExpr>(BOOLEAN(), "x");
+  auto live =
+      std::make_shared<core::CallTypedExpr>(BOOLEAN(), "if", field, match, no);
+  auto input = makeRowVector({"x"}, {makeFlatVector<bool>({true})});
+  ExprSet set({live, folded}, &spark);
+  EvalCtx context(execCtx_.get(), &set, input.get());
+  SelectivityVector rows(1);
+  VectorPtr result;
+  VELOX_ASSERT_USER_THROW(
+      set.expr(0)->eval(rows, context, result),
+      "Incompatible ordinary equality");
+  VELOX_ASSERT_USER_THROW(
+      set.expr(1)->evalFlatNoNulls(rows, context, result),
+      "Incompatible ordinary equality");
+  EXPECT_EQ(result, nullptr);
+}
+
+TEST_F(NullIfExprTest, conditionalRewritesPreserveBinding) {
+  auto query =
+      core::QueryCtx::Builder()
+          .ordinaryEqualityMode(CompareFlags::NullHandlingMode::kNullAsValue)
+          .build();
+  core::ExecCtx spark(pool(), query.get());
+  auto array = makeArrayVectorFromJson<int32_t>({"[1, null]"});
+  auto value = std::make_shared<core::ConstantTypedExpr>(array);
+  auto yes = std::make_shared<core::ConstantTypedExpr>(BOOLEAN(), true);
+  auto no = std::make_shared<core::ConstantTypedExpr>(BOOLEAN(), false);
+  auto match = std::make_shared<core::CallTypedExpr>(
+      BOOLEAN(), "case", value, value, yes, no);
+  auto nullIf =
+      std::make_shared<core::NullIfTypedExpr>(value, value, array->type());
+  auto flag = std::make_shared<core::FieldAccessTypedExpr>(BOOLEAN(), "x");
+  auto field = std::make_shared<core::FieldAccessTypedExpr>(array->type(), "a");
+  auto input = makeRowVector({"x", "a"}, {makeFlatVector<bool>({true}), array});
+  // Simplifying these expressions using the Spark value alone would yield
+  // false, x and a respectively, hiding the original comparison.
+  std::vector<core::TypedExprPtr> roots{
+      std::make_shared<core::CallTypedExpr>(BOOLEAN(), "if", match, no, flag),
+      std::make_shared<core::CallTypedExpr>(BOOLEAN(), "and", match, flag),
+      std::make_shared<core::CallTypedExpr>(
+          array->type(), "coalesce", nullIf, field)};
+  ExprSet set(roots, &spark);
+  EvalCtx context(execCtx_.get(), &set, input.get());
+  for (const auto& root : set.exprs()) {
+    VectorPtr result;
+    VELOX_ASSERT_USER_THROW(
+        root->eval(SelectivityVector(1), context, result),
+        "Incompatible ordinary equality");
+  }
+  EvalCtx compatible(&spark, &set, input.get());
+  std::vector<VectorPtr> results;
+  set.eval(SelectivityVector(1), compatible, results);
+  EXPECT_FALSE(results[0]->as<SimpleVector<bool>>()->valueAt(0));
+  EXPECT_TRUE(results[1]->as<SimpleVector<bool>>()->valueAt(0));
+  assertEqualVectors(array, results[2]);
 }
 
 TEST_F(NullIfExprTest, sparkNullIfRejectsImplicitCast) {
