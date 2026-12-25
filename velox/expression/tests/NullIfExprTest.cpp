@@ -561,6 +561,110 @@ TEST_F(NullIfExprTest, sparkNullIfRejectsImplicitCast) {
       ExprSet({expr}, &context), "NULLIF requires same-type operands");
 }
 
+TEST_F(NullIfExprTest, unboundEqualityRejectedOnExplicitContexts) {
+  using Mode = CompareFlags::NullHandlingMode;
+  auto legacyQuery = core::QueryCtx::create();
+  core::ExecCtx legacyExecCtx(pool_.get(), legacyQuery.get());
+  auto array = makeArrayVectorFromJson<int32_t>({"[1, null]"});
+  auto input = makeRowVector({"a"}, {array});
+  auto value = std::make_shared<core::ConstantTypedExpr>(array);
+  auto field = std::make_shared<core::FieldAccessTypedExpr>(array->type(), "a");
+  auto yes = std::make_shared<core::ConstantTypedExpr>(BOOLEAN(), true);
+  auto no = std::make_shared<core::ConstantTypedExpr>(BOOLEAN(), false);
+
+  // Roots 0 and 1 fold under legacy rules; roots 2 and 3 remain live special
+  // forms; root 4 is a plain independent literal.
+  std::vector<core::TypedExprPtr> sources{
+      std::make_shared<core::NullIfTypedExpr>(value, value, array->type()),
+      std::make_shared<core::CallTypedExpr>(
+          BOOLEAN(), "case", value, value, yes, no),
+      std::make_shared<core::NullIfTypedExpr>(field, value, array->type()),
+      std::make_shared<core::CallTypedExpr>(
+          BOOLEAN(), "case", field, value, yes, no),
+      yes};
+  SelectivityVector rows(1);
+  const std::string error = "Incompatible ordinary equality";
+
+  for (bool fold : {false, true}) {
+    SCOPED_TRACE(fold ? "fold=true" : "fold=false");
+    ExprSet legacySet(sources, &legacyExecCtx, fold);
+
+    // On its own unbound context, legacy Presto equality gives [1, null] for
+    // NULLIF and false for simple CASE on [1, null].
+    {
+      EvalCtx legacyEval(&legacyExecCtx, &legacySet, input.get());
+      std::vector<VectorPtr> results;
+      legacySet.eval(rows, legacyEval, results);
+      assertEqualVectors(array, results[0]);
+      EXPECT_FALSE(results[1]->as<SimpleVector<bool>>()->valueAt(0));
+      assertEqualVectors(array, results[2]);
+      EXPECT_FALSE(results[3]->as<SimpleVector<bool>>()->valueAt(0));
+      EXPECT_TRUE(results[4]->as<SimpleVector<bool>>()->valueAt(0));
+    }
+
+    for (auto explicitMode : {Mode::kNullAsIndeterminate, Mode::kNullAsValue}) {
+      SCOPED_TRACE(
+          explicitMode == Mode::kNullAsValue ? "explicit=kNullAsValue"
+                                             : "explicit=kNullAsIndeterminate");
+      auto boundQuery =
+          core::QueryCtx::Builder().ordinaryEqualityMode(explicitMode).build();
+      core::ExecCtx boundExecCtx(pool_.get(), boundQuery.get());
+      auto sentinel = makeFlatVector<bool>({false});
+
+      // Full-range evaluation rejects before writing any slot.
+      {
+        EvalCtx boundEval(&boundExecCtx, &legacySet, input.get());
+        std::vector<VectorPtr> results(5, sentinel);
+        VELOX_ASSERT_USER_THROW(
+            legacySet.eval(rows, boundEval, results), error);
+        for (int j = 0; j < 5; ++j) {
+          EXPECT_EQ(results[j].get(), sentinel.get());
+        }
+      }
+
+      for (int i = 0; i < 4; ++i) {
+        SCOPED_TRACE(fmt::format("root={}", i));
+        // Single-root slice evaluation rejects before writing.
+        {
+          EvalCtx boundEval(&boundExecCtx, &legacySet, input.get());
+          std::vector<VectorPtr> results(5, sentinel);
+          VELOX_ASSERT_USER_THROW(
+              legacySet.eval(i, i + 1, true, rows, boundEval, results), error);
+          for (int j = 0; j < 5; ++j) {
+            EXPECT_EQ(results[j].get(), sentinel.get());
+          }
+        }
+        // Direct node evaluation (regular and simplified) also rejects.
+        for (bool simplified : {false, true}) {
+          EvalCtx boundEval(&boundExecCtx, &legacySet, input.get());
+          VectorPtr result = sentinel;
+          if (simplified) {
+            VELOX_ASSERT_USER_THROW(
+                legacySet.expr(i)->evalSimplified(rows, boundEval, result),
+                error);
+          } else {
+            VELOX_ASSERT_USER_THROW(
+                legacySet.expr(i)->eval(rows, boundEval, result), error);
+          }
+          EXPECT_EQ(result.get(), sentinel.get());
+        }
+      }
+
+      // The independent literal slice is unaffected by legacy siblings.
+      {
+        EvalCtx boundEval(&boundExecCtx, &legacySet, input.get());
+        std::vector<VectorPtr> results(5, sentinel);
+        legacySet.eval(4, 5, true, rows, boundEval, results);
+        for (int j = 0; j < 4; ++j) {
+          EXPECT_EQ(results[j].get(), sentinel.get());
+        }
+        EXPECT_FALSE(results[4]->isNullAt(0));
+        EXPECT_TRUE(results[4]->as<SimpleVector<bool>>()->valueAt(0));
+      }
+    }
+  }
+}
+
 TEST_F(NullIfExprTest, queryScopedOrdinaryEquality) {
   using Mode = CompareFlags::NullHandlingMode;
   auto run = [](std::optional<Mode> mode) {
