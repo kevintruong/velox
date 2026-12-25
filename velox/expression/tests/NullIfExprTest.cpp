@@ -16,9 +16,12 @@
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <future>
 
+#include "velox/common/base/tests/GTestUtils.h"
 #include "velox/core/Expressions.h"
 #include "velox/expression/Expr.h"
+#include "velox/expression/OrdinaryEquality.h"
 #include "velox/functions/prestosql/registration/RegistrationFunctions.h"
 #include "velox/parse/ExpressionsParser.h"
 #include "velox/parse/TypeResolver.h"
@@ -258,6 +261,105 @@ TEST_F(NullIfExprTest, arrayWithNestedNulls) {
           "[1]",
       }),
       evaluateNullIf(aExpr, bExpr, input));
+}
+
+TEST_F(NullIfExprTest, ordinaryEqualityAdmission) {
+  using Mode = CompareFlags::NullHandlingMode;
+  for (auto expected : {Mode::kNullAsValue, Mode::kNullAsIndeterminate}) {
+    auto query = core::QueryCtx::create();
+    VELOX_ASSERT_USER_THROW(
+        detail::requireOrdinaryEquality(*query, expected),
+        "Missing or incompatible ordinary equality binding");
+    detail::bindOrdinaryEquality(*query, expected);
+    detail::requireOrdinaryEquality(*query, expected);
+    auto other = expected == Mode::kNullAsValue ? Mode::kNullAsIndeterminate
+                                                : Mode::kNullAsValue;
+    VELOX_ASSERT_USER_THROW(
+        detail::requireOrdinaryEquality(*query, other),
+        "Missing or incompatible ordinary equality binding");
+    VELOX_ASSERT_THROW(
+        detail::bindOrdinaryEquality(*query, other), "Registry already set");
+    detail::requireOrdinaryEquality(*query, expected);
+
+    // A generic registry copy bypasses the single-install helper.
+    auto replacement = core::QueryCtx::create();
+    detail::bindOrdinaryEquality(*replacement, other);
+    query->copyRegistriesFrom(*replacement, /*overwrite=*/true);
+    VELOX_ASSERT_USER_THROW(
+        detail::requireOrdinaryEquality(*query, expected),
+        "Missing or incompatible ordinary equality binding");
+  }
+}
+
+TEST_F(NullIfExprTest, sparkNullIfRejectsImplicitCast) {
+  auto query = core::QueryCtx::create();
+  detail::bindOrdinaryEquality(
+      *query, CompareFlags::NullHandlingMode::kNullAsValue);
+  core::ExecCtx context(pool(), query.get());
+  auto a = std::make_shared<core::FieldAccessTypedExpr>(INTEGER(), "a");
+  auto b = std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), "b");
+  auto expr = std::make_shared<core::NullIfTypedExpr>(a, b, BIGINT());
+  VELOX_ASSERT_USER_THROW(
+      ExprSet({expr}, &context), "NULLIF requires same-type operands");
+}
+
+TEST_F(NullIfExprTest, queryScopedOrdinaryEquality) {
+  using Mode = CompareFlags::NullHandlingMode;
+  auto run = [](std::optional<Mode> mode) {
+    auto query = core::QueryCtx::create();
+    if (mode) {
+      exec::detail::bindOrdinaryEquality(*query, *mode);
+    }
+    auto pool = memory::memoryManager()->addLeafPool();
+    core::ExecCtx execCtx(pool.get(), query.get());
+    velox::test::VectorMaker maker(pool.get());
+    auto array = maker.arrayVectorFromJson<int32_t>({"[1, null]"});
+    auto input = maker.rowVector({"a"}, {array});
+    auto constant = std::make_shared<core::ConstantTypedExpr>(array);
+    auto field =
+        std::make_shared<core::FieldAccessTypedExpr>(array->type(), "a");
+    const bool matches = mode == Mode::kNullAsValue;
+
+    // Compile constant and live inputs together so a nested fold must
+    // restore the outer query's mode before the live forms are constructed.
+    std::vector<core::TypedExprPtr> expressions;
+    for (const auto& lhs : std::vector<core::TypedExprPtr>{constant, field}) {
+      expressions.push_back(
+          std::make_shared<core::CallTypedExpr>(
+              BOOLEAN(),
+              "case",
+              lhs,
+              constant,
+              std::make_shared<core::ConstantTypedExpr>(BOOLEAN(), true),
+              std::make_shared<core::ConstantTypedExpr>(BOOLEAN(), false)));
+      expressions.push_back(
+          std::make_shared<core::NullIfTypedExpr>(
+              lhs, constant, array->type()));
+    }
+    for (bool fold : {false, true}) {
+      SCOPED_TRACE(fmt::format("matches={}, fold={}", matches, fold));
+      ExprSet set(expressions, &execCtx, fold);
+      EvalCtx context(&execCtx, &set, input.get());
+      std::vector<VectorPtr> results(expressions.size());
+      set.eval(SelectivityVector(1), context, results);
+      for (int i : {0, 2}) {
+        SCOPED_TRACE(i);
+        EXPECT_EQ(set.expr(i)->isConstant(), fold && i == 0);
+        EXPECT_EQ(set.expr(i + 1)->isConstant(), fold && i == 0);
+        ASSERT_FALSE(results[i]->isNullAt(0));
+        EXPECT_EQ(results[i]->as<SimpleVector<bool>>()->valueAt(0), matches);
+        EXPECT_EQ(results[i + 1]->isNullAt(0), matches);
+        if (!matches) {
+          assertEqualVectors(array, results[i + 1]);
+        }
+      }
+    }
+  };
+
+  auto spark = std::async(std::launch::async, run, Mode::kNullAsValue);
+  run(Mode::kNullAsIndeterminate);
+  run(std::nullopt);
+  spark.get();
 }
 
 // Asserts the result has at least one null and returns the set of unique
