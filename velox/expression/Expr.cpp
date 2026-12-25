@@ -2364,6 +2364,17 @@ void ExprSet::initializeAdaptiveCpuSampling(EvalCtx& context) {
   context.setTimerOverheadNanos(timerOverheadNanos_);
 }
 
+void ExprSet::checkOrdinaryEquality(const EvalCtx& context) const {
+  if (usesOrdinaryEquality_ && execCtx_ != context.execCtx()) {
+    const auto* query = context.execCtx()->queryCtx();
+    VELOX_USER_CHECK(
+        query &&
+            query->ordinaryEqualityMode() ==
+                execCtx_->queryCtx()->ordinaryEqualityMode(),
+        "Incompatible ordinary equality binding for expression evaluation");
+  }
+}
+
 void ExprSet::eval(
     int32_t begin,
     int32_t end,
@@ -2371,6 +2382,7 @@ void ExprSet::eval(
     const SelectivityVector& rows,
     EvalCtx& context,
     std::vector<VectorPtr>& result) {
+  checkOrdinaryEquality(context);
   VELOX_CHECK_EQ(lazyDereference_, context.lazyDereference());
   result.resize(exprs_.size());
   if (initialize) {
@@ -2445,6 +2457,7 @@ void ExprSetSimplified::eval(
     const SelectivityVector& rows,
     EvalCtx& context,
     std::vector<VectorPtr>& result) {
+  checkOrdinaryEquality(context);
   result.resize(exprs_.size());
   if (initialize) {
     clearSharedSubexprs();

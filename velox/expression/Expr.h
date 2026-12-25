@@ -929,6 +929,11 @@ class ExprSet {
     return lazyDereference_;
   }
 
+  // Called by the compiler before constant folding.
+  void markUsesOrdinaryEquality() {
+    usesOrdinaryEquality_ = true;
+  }
+
   // Flags a shared subexpression which needs to be reset (e.g. previously
   // computed results must be deleted) when evaluating new batch of data.
   void addToReset(const std::shared_ptr<Expr>& expr) {
@@ -961,6 +966,8 @@ class ExprSet {
       bool excludeSpecialForm = false) const;
 
  protected:
+  void checkOrdinaryEquality(const EvalCtx& context) const;
+
   /// Initializes adaptive CPU sampling state on the EvalCtx. Sets
   /// sampling flags, max overhead percentage, and measures CpuWallTimer
   /// overhead once per ExprSet.
@@ -982,6 +989,7 @@ class ExprSet {
   std::unordered_set<Expr*> memoizingExprs_;
   core::ExecCtx* const execCtx_;
   const bool lazyDereference_;
+  bool usesOrdinaryEquality_{false};
 
   // Set to true when expression-level tracers are configured for this ExprSet.
   // Cached to avoid re-querying TraceCtx at close time.

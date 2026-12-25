@@ -25,7 +25,6 @@
 #include "velox/expression/FieldReference.h"
 #include "velox/expression/LambdaExpr.h"
 #include "velox/expression/NullIfExpr.h"
-#include "velox/expression/OrdinaryEquality.h"
 #include "velox/expression/RowConstructor.h"
 #include "velox/expression/SimpleFunctionRegistry.h"
 #include "velox/expression/SpecialFormRegistry.h"
@@ -34,22 +33,13 @@ namespace facebook::velox::exec {
 
 namespace {
 
-constexpr std::string_view kOrdinaryEquality = "ordinaryEquality";
-
-struct OrdinaryEquality {
-  const CompareFlags::NullHandlingMode mode;
-};
-
-std::optional<CompareFlags::NullHandlingMode> ordinaryEqualityMode(
-    const core::QueryCtx& query) {
-  if (auto binding = query.registry<OrdinaryEquality>(kOrdinaryEquality)) {
-    return binding->mode;
-  }
-  return std::nullopt;
-}
-
 using core::ITypedExpr;
 using core::TypedExprPtr;
+
+// Constant folding recursively compiles a temporary ExprSet on this thread.
+// A change since entry records a dependency even if the final tree contains
+// only literals. Track native forms after rewriting, independent of SQL names.
+thread_local uint64_t ordinaryEqualityUses = 0;
 
 /// Parses a comma-separated list of function names that should turn on CPU
 /// tracking.
@@ -506,6 +496,11 @@ ExprPtr compileRewrittenExpression(
     }
   }
 
+  if (result->isSpecialForm() &&
+      (result->specialFormKind() == SpecialFormKind::kCase ||
+       result->specialFormKind() == SpecialFormKind::kNullIf)) {
+    ++ordinaryEqualityUses;
+  }
   result->computeMetadata();
   scope->visited[expr.get()] = result;
   return result;
@@ -551,33 +546,17 @@ std::unordered_set<std::string> collectFlatteningCandidates(
 }
 } // namespace
 
-void detail::bindOrdinaryEquality(
-    core::QueryCtx& query,
-    CompareFlags::NullHandlingMode mode) {
-  query.setRegistry(
-      kOrdinaryEquality,
-      std::make_shared<OrdinaryEquality>(OrdinaryEquality{mode}));
-}
-
-void detail::requireOrdinaryEquality(
-    const core::QueryCtx& query,
-    CompareFlags::NullHandlingMode expected) {
-  VELOX_USER_CHECK(
-      ordinaryEqualityMode(query) == expected,
-      "Missing or incompatible ordinary equality binding");
-}
-
 std::vector<std::shared_ptr<Expr>> compileExpressions(
     const std::vector<TypedExprPtr>& sources,
     core::ExecCtx* execCtx,
     ExprSet* exprSet,
     bool enableConstantFolding) {
+  const auto priorEqualityUses = ordinaryEqualityUses;
   const core::ExprCompilationContext::Scope compilationContextScope(
       {.driverUniqueId = execCtx->driverUniqueId(),
        .ordinaryEqualityMode =
-           ordinaryEqualityMode(*execCtx->queryCtx())
-               .value_or(
-                   CompareFlags::NullHandlingMode::kNullAsIndeterminate)});
+           execCtx->queryCtx()->ordinaryEqualityMode().value_or(
+               CompareFlags::NullHandlingMode::kNullAsIndeterminate)});
   Scope scope({}, nullptr, exprSet);
   std::vector<std::shared_ptr<Expr>> exprs;
   exprs.reserve(sources.size());
@@ -594,6 +573,9 @@ std::vector<std::shared_ptr<Expr>> compileExpressions(
 
   for (auto& source : sources) {
     exprs.push_back(compileExpression(source, &scope, ctx));
+  }
+  if (ordinaryEqualityUses != priorEqualityUses) {
+    exprSet->markUsesOrdinaryEquality();
   }
   return exprs;
 }

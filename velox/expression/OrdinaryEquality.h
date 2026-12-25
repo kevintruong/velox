@@ -18,24 +18,7 @@
 #include "velox/common/base/CompareFlags.h"
 #include "velox/vector/BaseVector.h"
 
-namespace facebook::velox::core {
-class QueryCtx;
-}
-
 namespace facebook::velox::exec::detail {
-
-/// Bind once on a fresh, privately owned query before any compilation.
-/// The caller must prevent registry overwrites for the lifetime of the query.
-/// A nested compilation (e.g. for constant folding) reads the binding again.
-void bindOrdinaryEquality(
-    core::QueryCtx& query,
-    CompareFlags::NullHandlingMode mode);
-
-/// For integrations receiving an existing context. Validate before folding,
-/// even when all the expressions in a plan are already constants.
-void requireOrdinaryEquality(
-    const core::QueryCtx& query,
-    CompareFlags::NullHandlingMode expected);
 
 /// Simple CASE and NULLIF match only when ordinary equality is TRUE.
 /// The mode controls nested nulls. Top-level nulls never match.

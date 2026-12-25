@@ -16,12 +16,12 @@
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <array>
 #include <future>
 
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/core/Expressions.h"
 #include "velox/expression/Expr.h"
-#include "velox/expression/OrdinaryEquality.h"
 #include "velox/functions/prestosql/registration/RegistrationFunctions.h"
 #include "velox/parse/ExpressionsParser.h"
 #include "velox/parse/TypeResolver.h"
@@ -266,35 +266,106 @@ TEST_F(NullIfExprTest, arrayWithNestedNulls) {
 TEST_F(NullIfExprTest, ordinaryEqualityAdmission) {
   using Mode = CompareFlags::NullHandlingMode;
   for (auto expected : {Mode::kNullAsValue, Mode::kNullAsIndeterminate}) {
-    auto query = core::QueryCtx::create();
+    auto unbound = core::QueryCtx::create();
+    auto query =
+        core::QueryCtx::Builder().ordinaryEqualityMode(expected).build();
+    query->requireOrdinaryEqualityMode(expected);
+    const auto other = expected == Mode::kNullAsValue
+        ? Mode::kNullAsIndeterminate
+        : Mode::kNullAsValue;
     VELOX_ASSERT_USER_THROW(
-        detail::requireOrdinaryEquality(*query, expected),
-        "Missing or incompatible ordinary equality binding");
-    detail::bindOrdinaryEquality(*query, expected);
-    detail::requireOrdinaryEquality(*query, expected);
-    auto other = expected == Mode::kNullAsValue ? Mode::kNullAsIndeterminate
-                                                : Mode::kNullAsValue;
-    VELOX_ASSERT_USER_THROW(
-        detail::requireOrdinaryEquality(*query, other),
-        "Missing or incompatible ordinary equality binding");
-    VELOX_ASSERT_THROW(
-        detail::bindOrdinaryEquality(*query, other), "Registry already set");
-    detail::requireOrdinaryEquality(*query, expected);
+        query->requireOrdinaryEqualityMode(other),
+        "Missing or incompatible ordinary equality");
 
-    // A generic registry copy bypasses the single-install helper.
-    auto replacement = core::QueryCtx::create();
-    detail::bindOrdinaryEquality(*replacement, other);
-    query->copyRegistriesFrom(*replacement, /*overwrite=*/true);
+    // Registry copies cannot install or replace a query's equality mode.
+    unbound->copyRegistriesFrom(*query);
+    EXPECT_FALSE(unbound->ordinaryEqualityMode().has_value());
     VELOX_ASSERT_USER_THROW(
-        detail::requireOrdinaryEquality(*query, expected),
-        "Missing or incompatible ordinary equality binding");
+        unbound->requireOrdinaryEqualityMode(expected),
+        "Missing or incompatible ordinary equality");
+    auto replacement =
+        core::QueryCtx::Builder().ordinaryEqualityMode(other).build();
+    query->copyRegistriesFrom(*replacement, /*overwrite=*/true);
+    EXPECT_EQ(query->ordinaryEqualityMode(), expected);
   }
 }
 
+TEST_F(NullIfExprTest, ordinaryEqualityAcrossEvaluators) {
+  using Mode = CompareFlags::NullHandlingMode;
+  auto array = makeArrayVectorFromJson<int32_t>({"[1, null]"});
+  auto input = makeRowVector({"a"}, {array});
+  auto constant = std::make_shared<core::ConstantTypedExpr>(array);
+  auto field = std::make_shared<core::FieldAccessTypedExpr>(array->type(), "a");
+  auto literal = std::make_shared<core::NullIfTypedExpr>(
+      constant, constant, array->type());
+  auto live =
+      std::make_shared<core::NullIfTypedExpr>(field, constant, array->type());
+  for (auto mode : {Mode::kNullAsValue, Mode::kNullAsIndeterminate}) {
+    auto source = core::QueryCtx::Builder().ordinaryEqualityMode(mode).build();
+    core::ExecCtx compiler(pool(), source.get());
+    ExprSet folded({literal}, &compiler);
+    ASSERT_TRUE(folded.expr(0)->isConstant());
+    ExprSet regular({live}, &compiler);
+    ExprSetSimplified simplified({live}, &compiler);
+    for (auto target : {Mode::kNullAsValue, Mode::kNullAsIndeterminate}) {
+      auto query =
+          core::QueryCtx::Builder().ordinaryEqualityMode(target).build();
+      core::ExecCtx evaluator(pool(), query.get());
+      for (ExprSet* set :
+           std::array<ExprSet*, 3>{&folded, &regular, &simplified}) {
+        EvalCtx context(&evaluator, set, input.get());
+        std::vector<VectorPtr> results(1);
+        if (mode != target) {
+          VELOX_ASSERT_USER_THROW(
+              set->eval(SelectivityVector(1), context, results),
+              "Incompatible ordinary equality");
+          EXPECT_EQ(results[0], nullptr);
+        } else {
+          set->eval(SelectivityVector(1), context, results);
+          EXPECT_EQ(results[0]->isNullAt(0), mode == Mode::kNullAsValue);
+        }
+      }
+    }
+  }
+}
+
+TEST_F(NullIfExprTest, foldedCaseRetainsEqualityBinding) {
+  using Mode = CompareFlags::NullHandlingMode;
+  auto query = core::QueryCtx::Builder()
+                   .ordinaryEqualityMode(Mode::kNullAsValue)
+                   .build();
+  core::ExecCtx compiler(pool(), query.get());
+  auto array = makeArrayVectorFromJson<int32_t>({"[1, null]"});
+  auto input = makeRowVector({array});
+  auto value = std::make_shared<core::ConstantTypedExpr>(array);
+  auto yes = std::make_shared<core::ConstantTypedExpr>(BOOLEAN(), true);
+  auto simpleCase = std::make_shared<core::CallTypedExpr>(
+      BOOLEAN(),
+      "case",
+      value,
+      value,
+      yes,
+      std::make_shared<core::ConstantTypedExpr>(BOOLEAN(), false));
+  ExprSet folded({simpleCase}, &compiler);
+  ASSERT_TRUE(folded.expr(0)->isConstant());
+  EvalCtx context(execCtx_.get(), &folded, input.get());
+  std::vector<VectorPtr> results;
+  VELOX_ASSERT_USER_THROW(
+      folded.eval(SelectivityVector(1), context, results),
+      "Incompatible ordinary equality");
+
+  // A user-written literal has no dependency on the compiler's mode.
+  ExprSet literal({yes}, &compiler);
+  EvalCtx other(execCtx_.get(), &literal, input.get());
+  literal.eval(SelectivityVector(1), other, results);
+  EXPECT_TRUE(results[0]->as<SimpleVector<bool>>()->valueAt(0));
+}
+
 TEST_F(NullIfExprTest, sparkNullIfRejectsImplicitCast) {
-  auto query = core::QueryCtx::create();
-  detail::bindOrdinaryEquality(
-      *query, CompareFlags::NullHandlingMode::kNullAsValue);
+  auto query =
+      core::QueryCtx::Builder()
+          .ordinaryEqualityMode(CompareFlags::NullHandlingMode::kNullAsValue)
+          .build();
   core::ExecCtx context(pool(), query.get());
   auto a = std::make_shared<core::FieldAccessTypedExpr>(INTEGER(), "a");
   auto b = std::make_shared<core::FieldAccessTypedExpr>(BIGINT(), "b");
@@ -306,10 +377,9 @@ TEST_F(NullIfExprTest, sparkNullIfRejectsImplicitCast) {
 TEST_F(NullIfExprTest, queryScopedOrdinaryEquality) {
   using Mode = CompareFlags::NullHandlingMode;
   auto run = [](std::optional<Mode> mode) {
-    auto query = core::QueryCtx::create();
-    if (mode) {
-      exec::detail::bindOrdinaryEquality(*query, *mode);
-    }
+    auto query = mode
+        ? core::QueryCtx::Builder().ordinaryEqualityMode(*mode).build()
+        : core::QueryCtx::create();
     auto pool = memory::memoryManager()->addLeafPool();
     core::ExecCtx execCtx(pool.get(), query.get());
     velox::test::VectorMaker maker(pool.get());
