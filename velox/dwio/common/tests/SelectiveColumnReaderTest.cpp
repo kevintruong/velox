@@ -21,6 +21,7 @@
 #include <cmath>
 #include <limits>
 #include <numeric>
+#include <type_traits>
 
 #include <gmock/gmock.h>
 
@@ -171,6 +172,7 @@ class TestColumnReader : public SelectiveColumnReader {
   }
 
   using SelectiveColumnReader::getFlatValues;
+  using SelectiveColumnReader::getUnsignedIntValues;
 
   /// Stages raw index values into the internal values buffer for direct
   /// visitor tests (e.g. DictionaryColumnVisitor::processRun reads indices
@@ -219,7 +221,13 @@ class GetFlatValuesTest : public ::testing::Test {
     const auto& selectedRows = sparseRows.empty() ? allRows : sparseRows;
     const RowSet rows(selectedRows.data(), selectedRows.size());
     VectorPtr result;
-    reader->getFlatValues<Source, Target>(rows, &result, type, true);
+    if constexpr (
+        std::is_unsigned_v<Source> || std::is_same_v<Source, uint128_t>) {
+      // Exercise the reader's choice of native output type.
+      reader->getUnsignedIntValues(rows, type, &result);
+    } else {
+      reader->getFlatValues<Source, Target>(rows, &result, type, true);
+    }
 
     auto* flat = result->as<FlatVector<Target>>();
     ASSERT_NE(flat, nullptr);
@@ -384,55 +392,70 @@ TEST_F(GetFlatValuesTest, int8ToInt64) {
 
 // Unsigned integer conversions.
 
-TEST_F(GetFlatValuesTest, uint8ToUint8) {
-  testConversion<uint8_t, uint8_t>(TINYINT(), {0, 1, 42, 255});
-  testConversion<uint8_t, uint8_t>(TINYINT(), {0, 1, 42, 255}, {1, 3});
+TEST_F(GetFlatValuesTest, uint8ToInt8) {
+  testConversion<uint8_t, int8_t>(TINYINT(), {0, 1, 42, 255});
+  testConversion<uint8_t, int8_t>(TINYINT(), {0, 1, 42, 255}, {1, 3});
 }
 
-TEST_F(GetFlatValuesTest, uint16ToUint16) {
-  testConversion<uint16_t, uint16_t>(SMALLINT(), {0, 1, 42, 65'535});
-  testConversion<uint16_t, uint16_t>(SMALLINT(), {0, 1, 42, 65'535}, {0, 2});
+TEST_F(GetFlatValuesTest, uint16ToInt16) {
+  testConversion<uint16_t, int16_t>(SMALLINT(), {0, 1, 42, 65'535});
+  testConversion<uint16_t, int16_t>(SMALLINT(), {0, 1, 42, 65'535}, {0, 3});
 }
 
-TEST_F(GetFlatValuesTest, uint32ToUint8) {
-  testConversion<uint32_t, uint8_t>(TINYINT(), {0, 1, 42, 200});
-  testConversion<uint32_t, uint8_t>(TINYINT(), {0, 1, 42, 200}, {2, 3});
+TEST_F(GetFlatValuesTest, uint32ToInt8) {
+  testConversion<uint32_t, int8_t>(TINYINT(), {0, 1, 42, 200});
+  testConversion<uint32_t, int8_t>(TINYINT(), {0, 1, 42, 200}, {2, 3});
 }
 
-TEST_F(GetFlatValuesTest, uint32ToUint16) {
-  testConversion<uint32_t, uint16_t>(SMALLINT(), {0, 1, 42, 60'000});
-  testConversion<uint32_t, uint16_t>(SMALLINT(), {0, 1, 42, 60'000}, {0, 3});
+TEST_F(GetFlatValuesTest, uint32ToInt16) {
+  testConversion<uint32_t, int16_t>(SMALLINT(), {0, 1, 42, 60'000});
+  testConversion<uint32_t, int16_t>(SMALLINT(), {0, 1, 42, 60'000}, {0, 3});
 }
 
-TEST_F(GetFlatValuesTest, uint32ToUint32) {
-  testConversion<uint32_t, uint32_t>(INTEGER(), {0, 1, 42, 4'294'967'295U});
-  testConversion<uint32_t, uint32_t>(
-      INTEGER(), {0, 1, 42, 4'294'967'295U}, {1, 2});
+TEST_F(GetFlatValuesTest, uint32ToInt32) {
+  testConversion<uint32_t, int32_t>(INTEGER(), {0, 1, 42, 4'294'967'295U});
+  testConversion<uint32_t, int32_t>(
+      INTEGER(), {0, 1, 42, 4'294'967'295U}, {1, 3});
 }
 
-TEST_F(GetFlatValuesTest, uint32ToUint64) {
-  testConversion<uint32_t, uint64_t>(BIGINT(), {0, 1, 42, 4'294'967'295U});
-  testConversion<uint32_t, uint64_t>(
+TEST_F(GetFlatValuesTest, uint32ToInt64) {
+  testConversion<uint32_t, int64_t>(BIGINT(), {0, 1, 42, 4'294'967'295U});
+  testConversion<uint32_t, int64_t>(
       BIGINT(), {0, 1, 42, 4'294'967'295U}, {0, 3});
 }
 
-TEST_F(GetFlatValuesTest, uint64ToUint64) {
-  testConversion<uint64_t, uint64_t>(BIGINT(), {0, 1, 42, 1'000'000'000ULL});
-  testConversion<uint64_t, uint64_t>(
-      BIGINT(), {0, 1, 42, 1'000'000'000ULL}, {1, 3});
+TEST_F(GetFlatValuesTest, uint64ToInt64) {
+  testConversion<uint64_t, int64_t>(BIGINT(), {0, 1, 42, UINT64_MAX});
+  testConversion<uint64_t, int64_t>(BIGINT(), {0, 1, 42, UINT64_MAX}, {1, 3});
 }
 
-TEST_F(GetFlatValuesTest, uint64ToUint128) {
-  testConversion<uint64_t, uint128_t>(
-      DECIMAL(38, 0), {0, 1, 42, 1'000'000'000ULL});
-  testConversion<uint64_t, uint128_t>(
-      DECIMAL(38, 0), {0, 1, 42, 1'000'000'000ULL}, {0, 2, 3});
+TEST_F(GetFlatValuesTest, uint64ToInt128) {
+  testConversion<uint64_t, int128_t>(DECIMAL(38, 0), {0, 1, 42, UINT64_MAX});
+  testConversion<uint64_t, int128_t>(
+      DECIMAL(38, 0), {0, 1, 42, UINT64_MAX}, {0, 2, 3});
 }
 
-TEST_F(GetFlatValuesTest, uint128ToUint128) {
-  testConversion<uint128_t, uint128_t>(DECIMAL(38, 0), {0, 1, 42, 1'000'000});
-  testConversion<uint128_t, uint128_t>(
-      DECIMAL(38, 0), {0, 1, 42, 1'000'000}, {1, 2});
+TEST_F(GetFlatValuesTest, uint128ToInt128) {
+  testConversion<uint128_t, int128_t>(DECIMAL(38, 0), {0, 1, 42, 1'000'000});
+  testConversion<uint128_t, int128_t>(
+      DECIMAL(38, 0), {0, 1, 42, 1'000'000}, {1, 3});
+}
+
+TEST_F(GetFlatValuesTest, allNullUint32ToInt64) {
+  auto reader = makeReader(BIGINT());
+  const std::vector<int32_t> rows{0, 1, 2};
+  reader->setupValues<uint32_t>({0, 0, 0}, rows);
+  reader->setAllNull();
+
+  VectorPtr result;
+  reader->getUnsignedIntValues(
+      RowSet(rows.data(), rows.size()), BIGINT(), &result);
+  ASSERT_NE(result->as<ConstantVector<int64_t>>(), nullptr);
+  EXPECT_EQ(result->typeKind(), TypeKind::BIGINT);
+  ASSERT_EQ(result->size(), rows.size());
+  for (vector_size_t i = 0; i < result->size(); ++i) {
+    EXPECT_TRUE(result->isNullAt(i));
+  }
 }
 
 // Floating-point conversions.
