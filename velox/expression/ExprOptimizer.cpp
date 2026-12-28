@@ -35,8 +35,8 @@ core::TypedExprPtr tryConstantFold(
     core::QueryCtx* queryCtx,
     memory::MemoryPool* pool,
     const MakeFailExpr& makeFailExpr) {
+  auto dependency = core::OrdinaryEqualityDependency::kIndependent;
   try {
-    auto dependency = core::OrdinaryEqualityDependency::kIndependent;
     if (auto results = exec::tryEvaluateConstantExpression(
             expr, pool, queryCtx, false, &dependency)) {
       return std::make_shared<core::ConstantTypedExpr>(results, dependency);
@@ -46,7 +46,10 @@ core::TypedExprPtr tryConstantFold(
     if (e.errorCode() == exec::detail::kOrdinaryEqualityBindingMismatch) {
       throw;
     }
-    if (makeFailExpr != nullptr) {
+    // A deferred failure can depend on a comparison that succeeds under
+    // another binding. Keep the original expression and its tagged inputs.
+    if (makeFailExpr != nullptr &&
+        dependency == core::OrdinaryEqualityDependency::kIndependent) {
       const auto result = makeFailExpr(e.message(), expr->type());
       VELOX_USER_CHECK(
           *result->type() == *expr->type(),

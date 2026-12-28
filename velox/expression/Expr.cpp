@@ -2571,10 +2571,10 @@ VectorPtr tryEvaluateConstantExpressionInternal(
     velox::exec::EvalCtx evalCtx(execCtx, &exprSet, data.get());
     velox::SelectivityVector singleRow(1);
     std::vector<velox::VectorPtr> results(1);
-    exprSet.eval(singleRow, evalCtx, results);
     if (dependency) {
       *dependency = exprSet.expr(0)->equalityDependency();
     }
+    exprSet.eval(singleRow, evalCtx, results);
     return results.at(0);
   }
 

@@ -757,6 +757,56 @@ TEST_F(NullIfExprTest, skippedEqualityDependency) {
   }
 }
 
+TEST_F(NullIfExprTest, foldingDependentRowErrorPreservesBinding) {
+  using Mode = CompareFlags::NullHandlingMode;
+  auto spark = core::QueryCtx::Builder()
+                   .ordinaryEqualityMode(Mode::kNullAsValue)
+                   .build();
+  auto presto = core::QueryCtx::Builder()
+                    .ordinaryEqualityMode(Mode::kNullAsIndeterminate)
+                    .build();
+  core::ExecCtx sparkExec(pool(), spark.get()),
+      prestoExec(pool(), presto.get());
+  auto array = std::make_shared<core::ConstantTypedExpr>(
+      makeArrayVectorFromJson<int32_t>({"[1, null]"}));
+  auto integer = [](int64_t value) {
+    return std::make_shared<core::ConstantTypedExpr>(BIGINT(), value);
+  };
+  // The denominator is zero under Spark equality and one under Presto.
+  auto denominator = std::make_shared<core::CallTypedExpr>(
+      BIGINT(), "case", array, array, integer(0), integer(1));
+  auto original = std::make_shared<core::CallTypedExpr>(
+      BIGINT(), "divide", integer(7), denominator);
+  auto row = BaseVector::create<RowVector>(ROW({}), 1, pool());
+  std::vector<VectorPtr> results(2);
+  auto evaluate = [&](const core::TypedExprPtr& expr, core::ExecCtx& exec) {
+    results.assign(2, nullptr);
+    auto wrapped = std::make_shared<core::CallTypedExpr>(BIGINT(), "try", expr);
+    ExprSet set({integer(99), wrapped}, &exec, false);
+    EvalCtx ctx(&exec, &set, row.get());
+    set.eval(SelectivityVector(1), ctx, results);
+  };
+  evaluate(original, prestoExec);
+  ASSERT_FALSE(results[1]->isNullAt(0));
+  EXPECT_EQ(results[1]->as<SimpleVector<int64_t>>()->valueAt(0), 7);
+  evaluate(original, sparkExec);
+  EXPECT_TRUE(results[1]->isNullAt(0));
+
+  int calls = 0;
+  auto optimized = expression::optimize(
+      original, spark.get(), pool(), [&](const std::string&, const TypePtr&) {
+        ++calls;
+        return parseExpr("cast(fail('division by zero') as bigint)", ROW({}));
+      });
+  EXPECT_EQ(calls, 0);
+  evaluate(optimized, sparkExec);
+  EXPECT_TRUE(results[1]->isNullAt(0));
+  VELOX_ASSERT_USER_THROW(
+      evaluate(optimized, prestoExec), "Incompatible ordinary equality");
+  EXPECT_EQ(results[0], nullptr);
+  EXPECT_EQ(results[1], nullptr);
+}
+
 TEST_F(NullIfExprTest, unboundEqualityRejectedOnExplicitContexts) {
   using Mode = CompareFlags::NullHandlingMode;
   auto legacyQuery = core::QueryCtx::create();
