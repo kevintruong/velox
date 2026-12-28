@@ -370,6 +370,17 @@ TEST_F(StringTest, levenshtein) {
 
   EXPECT_EQ(levenshtein("", "", 0), 0);
 
+  // Verify that levenshtein returns -1 for any negative threshold.
+  EXPECT_EQ(levenshtein("", "", -1), -1);
+  EXPECT_EQ(levenshtein("abc", "", -1), -1);
+  EXPECT_EQ(levenshtein("", "ab", -2), -1);
+  EXPECT_EQ(levenshtein("千世", "", -1), -1);
+  EXPECT_EQ(levenshtein("abc", "abc", -1), -1);
+  constexpr auto kMin = std::numeric_limits<int32_t>::min();
+  EXPECT_EQ(levenshtein("", "", kMin), -1);
+  EXPECT_EQ(levenshtein("abc", "", kMin), -1);
+  EXPECT_EQ(levenshtein("abc", "abc", kMin), -1);
+
   EXPECT_EQ(levenshtein("aaapppp", "", 8), 7);
   EXPECT_EQ(levenshtein("aaapppp", "", 7), 7);
   EXPECT_EQ(levenshtein("aaapppp", "", 6), -1);

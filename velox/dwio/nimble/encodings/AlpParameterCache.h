@@ -56,11 +56,13 @@ class AlpParameterCache {
     bool operator==(const Parameters& other) const = default;
   };
 
-  /// The pairs a full search compared on its whole sample, and the estimated
-  /// bits per sampled value of the pair it selected.
+  /// The candidate pairs and selected pair's estimated bits per sampled
+  /// value, with the source stream's row count and cost per exception.
   struct Candidates {
     std::vector<Parameters> pairs;
     double bitsPerValue{0};
+    uint32_t rowCount{0};
+    uint64_t exceptionBits{0};
   };
 
   /// Creates a cache that reuses the candidates of a full search up to
@@ -88,6 +90,12 @@ class AlpParameterCache {
   /// they were reused 'maxCandidateReuses' times since they were set.
   /// The pointer is valid until the next setCandidates() or cache destruction.
   const Candidates* FOLLY_NULLABLE reuseCandidates();
+
+  /// Returns the saved candidates, even if their reuse budget is exhausted.
+  /// The pointer is valid until the next setCandidates() or cache destruction.
+  const Candidates* FOLLY_NULLABLE candidates() const {
+    return candidates_ ? &*candidates_ : nullptr;
+  }
 
   /// Keeps the candidates of a full search, replacing earlier ones.
   /// Empty pairs clear the saved candidates.
