@@ -1062,8 +1062,9 @@ VectorPtr tryEvaluateConstantExpression(
     bool suppressEvaluationFailures = false);
 
 /// Variant of `tryEvaluateConstantExpression` with a raw pointer to QueryCtx
-/// instead of a shared_ptr, used by `ExprOptimizer`. Before evaluating a constant expression,
-/// writes its required binding to dependency, including when evaluation throws.
+/// instead of a shared_ptr, used by `ExprOptimizer`. Before evaluating a
+/// constant expression, writes its required binding to dependency, including
+/// when evaluation throws.
 VectorPtr tryEvaluateConstantExpression(
     const core::TypedExprPtr& expr,
     memory::MemoryPool* pool,
