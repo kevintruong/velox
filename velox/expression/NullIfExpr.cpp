@@ -54,6 +54,7 @@ void NullIfExpr::evalSpecialForm(
     const SelectivityVector& rows,
     EvalCtx& context,
     VectorPtr& result) {
+  checkOrdinaryEquality(context);
   VectorPtr aResult;
   inputs_[0]->eval(rows, context, aResult);
 
@@ -154,7 +155,7 @@ ExprPtr NullIfExpr::create(
   if (*inputs[0]->type() != *commonType || *inputs[1]->type() != *commonType) {
     // This cast path uses Presto hooks. A different equality rule alone
     // cannot establish compatible coercion or error semantics.
-    VELOX_USER_CHECK(
+    VELOX_CHECK_ORDINARY_EQUALITY_BINDING(
         core::ExprCompilationContext::current().ordinaryEqualityMode ==
             CompareFlags::NullHandlingMode::kNullAsIndeterminate,
         "NULLIF requires same-type operands for null-as-value equality");

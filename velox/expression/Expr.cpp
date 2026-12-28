@@ -38,6 +38,7 @@
 #include "velox/expression/ExpressionExceptionProperties.h"
 #include "velox/expression/FieldReference.h"
 #include "velox/expression/LambdaExpr.h"
+#include "velox/expression/OrdinaryEquality.h"
 #include "velox/expression/PeeledEncoding.h"
 #include "velox/expression/ScopedVarSetter.h"
 #include "velox/expression/VectorFunction.h"
@@ -815,6 +816,7 @@ void Expr::evalFlatNoNullsImpl(
     EvalCtx& context,
     VectorPtr& result,
     const ExprSet* parentExprSet) {
+  checkOrdinaryEquality(context);
   ExprExceptionContext exprExceptionContext{this, context.row(), parentExprSet};
   ExceptionContextSetter exceptionContext(
       {.messageFunc = parentExprSet ? onTopLevelException : onException,
@@ -2379,7 +2381,7 @@ void ExprSet::initializeAdaptiveCpuSampling(EvalCtx& context) {
 void Expr::checkOrdinaryEquality(const EvalCtx& context) const {
   if (equalityDependency_ != core::OrdinaryEqualityDependency::kIndependent) {
     const auto* query = context.execCtx()->queryCtx();
-    VELOX_USER_CHECK(
+    VELOX_CHECK_ORDINARY_EQUALITY_BINDING(
         query &&
             core::ordinaryEqualityDependency(query->ordinaryEqualityMode()) ==
                 equalityDependency_,

@@ -561,6 +561,202 @@ TEST_F(NullIfExprTest, sparkNullIfRejectsImplicitCast) {
       ExprSet({expr}, &context), "NULLIF requires same-type operands");
 }
 
+TEST_F(NullIfExprTest, directEqualityBinding) {
+  using Mode = CompareFlags::NullHandlingMode;
+  auto a = makeArrayVectorFromJson<int32_t>({"[1, null]"});
+  auto input = makeRowVector({"a"}, {a});
+  auto field = std::make_shared<core::FieldAccessTypedExpr>(a->type(), "a");
+  auto c = std::make_shared<core::ConstantTypedExpr>(a);
+  auto yes = std::make_shared<core::ConstantTypedExpr>(BOOLEAN(), true);
+  auto no = std::make_shared<core::ConstantTypedExpr>(BOOLEAN(), false);
+  auto live = std::make_shared<core::CallTypedExpr>(
+      BOOLEAN(), "case", field, field, yes, no);
+  auto nullIf =
+      std::make_shared<core::NullIfTypedExpr>(field, field, a->type());
+  auto constant =
+      std::make_shared<core::CallTypedExpr>(BOOLEAN(), "case", c, c, yes, no);
+  SelectivityVector rows(1);
+  for (bool spark : {false, true}) {
+    auto query =
+        core::QueryCtx::Builder()
+            .ordinaryEqualityMode(
+                spark ? Mode::kNullAsValue : Mode::kNullAsIndeterminate)
+            .build();
+    core::ExecCtx exec(pool(), query.get());
+    auto folded = expression::optimize(constant, query.get(), pool());
+    ASSERT_TRUE(folded->isConstantKind());
+    ExprSet set({live, nullIf, folded, yes}, &exec, false);
+    EvalCtx matching(&exec, &set, input.get());
+    EvalCtx legacy(execCtx_.get(), &set, input.get());
+    for (int i = 0; i < 4; ++i) {
+      for (int method = 0; method < 3; ++method) {
+        if (method == 2 && i < 2) {
+          continue;
+        }
+        SCOPED_TRACE(
+            fmt::format("spark={}, root={}, method={}", spark, i, method));
+        VectorPtr result;
+        auto evaluate = [&](EvalCtx& ctx) {
+          auto* expr = set.expr(i).get();
+          if (method == 0) {
+            expr->evalSpecialForm(rows, ctx, result);
+          } else if (method == 1) {
+            expr->evalSpecialFormSimplified(rows, ctx, result);
+          } else {
+            expr->evalFlatNoNullsImpl(rows, ctx, result, nullptr);
+          }
+        };
+        if (i != 3) {
+          // Keep checking the remaining entry points after a failed assertion.
+          auto reject = [&] {
+            VELOX_ASSERT_USER_THROW(
+                evaluate(legacy), "Incompatible ordinary equality");
+          };
+          reject();
+          EXPECT_EQ(result, nullptr);
+        } else {
+          evaluate(legacy);
+          EXPECT_TRUE(result->as<SimpleVector<bool>>()->valueAt(0));
+        }
+        result.reset();
+        evaluate(matching);
+        if (i == 1) {
+          EXPECT_EQ(result->isNullAt(0), spark);
+          if (!spark) {
+            EXPECT_TRUE(result->equalValueAt(a.get(), 0, 0));
+          }
+        } else {
+          EXPECT_EQ(
+              result->as<SimpleVector<bool>>()->valueAt(0), spark || i == 3);
+        }
+      }
+    }
+  }
+}
+
+TEST_F(NullIfExprTest, equalityErrorsBypassFoldRecovery) {
+  using Mode = CompareFlags::NullHandlingMode;
+  auto spark = core::QueryCtx::Builder()
+                   .ordinaryEqualityMode(Mode::kNullAsValue)
+                   .build();
+  auto presto = core::QueryCtx::Builder()
+                    .ordinaryEqualityMode(Mode::kNullAsIndeterminate)
+                    .build();
+  core::ExecCtx exec(pool(), presto.get());
+  auto c = std::make_shared<core::ConstantTypedExpr>(
+      makeArrayVectorFromJson<int32_t>({"[1, null]"}));
+  auto yes = std::make_shared<core::ConstantTypedExpr>(BOOLEAN(), true);
+  auto no = std::make_shared<core::ConstantTypedExpr>(BOOLEAN(), false);
+  auto match =
+      std::make_shared<core::CallTypedExpr>(BOOLEAN(), "case", c, c, yes, no);
+  auto folded = expression::optimize(match, spark.get(), pool());
+  auto wrapped =
+      std::make_shared<core::CallTypedExpr>(BOOLEAN(), "eq", folded, yes);
+  auto input = BaseVector::create<RowVector>(ROW({}), 1, pool());
+  for (bool literal : {false, true}) {
+    for (bool useTry : {false, true}) {
+      SCOPED_TRACE(fmt::format("literal={}, try={}", literal, useTry));
+      int calls = 0;
+      expression::MakeFailExpr recover =
+          [&](const std::string&, const TypePtr&) -> core::TypedExprPtr {
+        ++calls;
+        if (literal) {
+          return no;
+        }
+        return parseExpr("cast(fail('deferred') as boolean)", ROW({}));
+      };
+      std::vector<VectorPtr> results(2);
+      auto run = [&] {
+        auto root =
+            expression::optimize(wrapped, presto.get(), pool(), recover);
+        if (useTry) {
+          root = std::make_shared<core::CallTypedExpr>(BOOLEAN(), "try", root);
+        }
+        ExprSet set({yes, root}, &exec, false);
+        EvalCtx ctx(&exec, &set, input.get());
+        set.eval(SelectivityVector(1), ctx, results);
+      };
+      auto reject = [&] {
+        VELOX_ASSERT_USER_THROW(run(), "Incompatible ordinary equality");
+      };
+      reject();
+      EXPECT_EQ(calls, 0);
+      EXPECT_EQ(results[0], nullptr);
+      EXPECT_EQ(results[1], nullptr);
+      auto valid = expression::optimize(wrapped, spark.get(), pool(), recover);
+      ASSERT_TRUE(valid->isConstantKind());
+      EXPECT_TRUE(valid->asUnchecked<core::ConstantTypedExpr>()->toBool());
+      EXPECT_EQ(calls, 0);
+    }
+  }
+  EXPECT_THROW(
+      expression::optimize(wrapped, presto.get(), pool()), VeloxUserError);
+  auto mixed = std::make_shared<core::NullIfTypedExpr>(
+      std::make_shared<core::ConstantTypedExpr>(INTEGER(), int32_t{1}),
+      std::make_shared<core::ConstantTypedExpr>(BIGINT(), int64_t{1}),
+      BIGINT());
+  int recovered = 0;
+  expression::MakeFailExpr recover = [&](const std::string&,
+                                         const TypePtr& type) {
+    ++recovered;
+    return std::make_shared<core::ConstantTypedExpr>(type, int32_t{0});
+  };
+  auto rejectMixed = [&] {
+    VELOX_ASSERT_USER_THROW(
+        expression::optimize(mixed, spark.get(), pool(), recover),
+        "NULLIF requires same-type operands");
+  };
+  rejectMixed();
+  EXPECT_EQ(recovered, 0);
+  VELOX_ASSERT_USER_THROW(
+      expression::optimize(mixed, spark.get(), pool()),
+      "NULLIF requires same-type operands");
+}
+
+TEST_F(NullIfExprTest, skippedEqualityDependency) {
+  auto spark =
+      core::QueryCtx::Builder()
+          .ordinaryEqualityMode(CompareFlags::NullHandlingMode::kNullAsValue)
+          .build();
+  core::ExecCtx exec(pool(), spark.get());
+  auto a = makeArrayVectorFromJson<int32_t>({"[1, null]"});
+  auto c = std::make_shared<core::ConstantTypedExpr>(a);
+  auto yes = std::make_shared<core::ConstantTypedExpr>(BOOLEAN(), true);
+  auto no = std::make_shared<core::ConstantTypedExpr>(BOOLEAN(), false);
+  auto match =
+      std::make_shared<core::CallTypedExpr>(BOOLEAN(), "case", c, c, yes, no);
+  auto folded = expression::optimize(match, spark.get(), pool());
+  auto flag = std::make_shared<core::FieldAccessTypedExpr>(BOOLEAN(), "x");
+  auto parent = std::make_shared<core::CallTypedExpr>(
+      BOOLEAN(), "coalesce", flag, folded);
+  // The first argument is non-null. Checking only evaluated children would
+  // miss the dependency of the second argument.
+  auto input = makeRowVector({"x"}, {makeFlatVector<bool>({false})});
+  ExprSet set({folded, parent}, &exec, false);
+  EvalCtx other(execCtx_.get(), &set, input.get());
+  EvalCtx same(&exec, &set, input.get());
+  SelectivityVector rows(1);
+  for (const auto& root : set.exprs()) {
+    VectorPtr result;
+    VELOX_ASSERT_USER_THROW(
+        root->evalSimplified(rows, other, result),
+        "Incompatible ordinary equality");
+    EXPECT_EQ(result, nullptr);
+    auto reject = [&] {
+      VELOX_ASSERT_USER_THROW(
+          root->evalSpecialFormSimplified(rows, other, result),
+          "Incompatible ordinary equality");
+    };
+    reject();
+    EXPECT_EQ(result, nullptr);
+    result.reset();
+    root->evalSpecialFormSimplified(rows, same, result);
+    ASSERT_FALSE(result->isNullAt(0));
+    EXPECT_EQ(
+        result->as<SimpleVector<bool>>()->valueAt(0), root == set.expr(0));
+  }
+}
+
 TEST_F(NullIfExprTest, unboundEqualityRejectedOnExplicitContexts) {
   using Mode = CompareFlags::NullHandlingMode;
   auto legacyQuery = core::QueryCtx::create();

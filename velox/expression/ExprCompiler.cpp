@@ -25,6 +25,7 @@
 #include "velox/expression/FieldReference.h"
 #include "velox/expression/LambdaExpr.h"
 #include "velox/expression/NullIfExpr.h"
+#include "velox/expression/OrdinaryEquality.h"
 #include "velox/expression/RowConstructor.h"
 #include "velox/expression/SimpleFunctionRegistry.h"
 #include "velox/expression/SpecialFormRegistry.h"
@@ -500,7 +501,7 @@ ExprPtr compileRewrittenExpression(
   } else if (expr->isConstantKind()) {
     dependency =
         expr->asUnchecked<core::ConstantTypedExpr>()->equalityDependency();
-    VELOX_USER_CHECK(
+    VELOX_CHECK_ORDINARY_EQUALITY_BINDING(
         dependency == core::OrdinaryEqualityDependency::kIndependent ||
             dependency ==
                 core::ordinaryEqualityDependency(

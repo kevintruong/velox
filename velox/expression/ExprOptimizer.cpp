@@ -22,15 +22,14 @@
 #include "velox/expression/Expr.h"
 #include "velox/expression/ExprRewriteRegistry.h"
 #include "velox/expression/ExprUtils.h"
+#include "velox/expression/OrdinaryEquality.h"
 
 namespace facebook::velox::expression {
 
 namespace {
 
 // Tries constant folding input `expr` with `tryEvaluateConstantExpression` API
-// and returns the evaluated expression if constant folding succeeds. If
-// `tryEvaluateConstantExpression` throws a `VeloxUserError`, returns the
-// result of applying `makeFailExpr` to `expr`, otherwise returns `expr`.
+// and defers recoverable evaluation errors to execution.
 core::TypedExprPtr tryConstantFold(
     const core::TypedExprPtr& expr,
     core::QueryCtx* queryCtx,
@@ -42,7 +41,11 @@ core::TypedExprPtr tryConstantFold(
             expr, pool, queryCtx, false, &dependency)) {
       return std::make_shared<core::ConstantTypedExpr>(results, dependency);
     }
-  } catch (VeloxUserError& e) {
+  } catch (const VeloxUserError& e) {
+    // A replacement could erase a binding or hide it behind TRY.
+    if (e.errorCode() == exec::detail::kOrdinaryEqualityBindingMismatch) {
+      throw;
+    }
     if (makeFailExpr != nullptr) {
       const auto result = makeFailExpr(e.message(), expr->type());
       VELOX_USER_CHECK(

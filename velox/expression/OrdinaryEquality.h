@@ -16,9 +16,25 @@
 #pragma once
 
 #include "velox/common/base/CompareFlags.h"
+#include "velox/common/base/Exceptions.h"
 #include "velox/vector/BaseVector.h"
 
 namespace facebook::velox::exec::detail {
+
+// Binding failures invalidate the expression before evaluation. Keep them
+// distinct from row errors that an optimizer can defer until execution.
+inline constexpr char kOrdinaryEqualityBindingMismatch[] =
+    "ORDINARY_EQUALITY_BINDING_MISMATCH";
+
+#define VELOX_CHECK_ORDINARY_EQUALITY_BINDING(condition, message)        \
+  _VELOX_CHECK_AND_THROW_IMPL(                                           \
+      condition,                                                         \
+      #condition,                                                        \
+      ::facebook::velox::VeloxUserError,                                 \
+      ::facebook::velox::error_source::kErrorSourceUser.c_str(),         \
+      ::facebook::velox::exec::detail::kOrdinaryEqualityBindingMismatch, \
+      false,                                                             \
+      message)
 
 /// Simple CASE and NULLIF match only when ordinary equality is TRUE.
 /// The mode controls nested nulls. Top-level nulls never match.
