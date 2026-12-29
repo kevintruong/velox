@@ -69,6 +69,15 @@ class PaimonTableOptions {
   static constexpr const char* kDeletionVectorsEnabled =
       "deletion-vectors.enabled";
 
+  /// Whether each row of an append-only table has a row ID and a sequence
+  /// number, which its _ROW_ID and _SEQUENCE_NUMBER columns read.
+  static constexpr const char* kRowTrackingEnabled = "row-tracking.enabled";
+
+  /// Whether the audit_log and binlog tables of a primary-key table have the
+  /// _SEQUENCE_NUMBER column.
+  static constexpr const char* kTableReadSequenceNumberEnabled =
+      "table-read.sequence-number.enabled";
+
   /// Whether compaction looks up keys in higher levels even if no other option
   /// asks for it.
   static constexpr const char* kForceLookup = "force-lookup";
@@ -93,6 +102,135 @@ class PaimonTableOptions {
   /// groups let a DELETE row replace the merged row of its key.
   static constexpr const char* kPartialUpdateRemoveRecordOnSequenceGroup =
       "partial-update.remove-record-on-sequence-group";
+
+  /// VARCHAR column whose values give the row kinds of the rows that writes
+  /// take.
+  static constexpr const char* kRowKindField = "rowkind.field";
+
+  /// Whether writes skip UPDATE_BEFORE rows.
+  static constexpr const char* kIgnoreUpdateBefore = "ignore-update-before";
+
+  /// Number of buckets of each partition: greater than 0 for fixed buckets, or
+  /// -1 for dynamic buckets of a primary-key table and unaware buckets of an
+  /// append-only table. Primary-key tables also take -2, the postpone bucket.
+  static constexpr const char* kBucket = "bucket";
+
+  /// Comma-separated columns whose hash picks the bucket of a row.
+  static constexpr const char* kBucketKey = "bucket-key";
+
+  /// Function that maps the bucket key of a row to its bucket. See
+  /// PaimonBucketFunctionType.
+  static constexpr const char* kBucketFunctionType = "bucket-function.type";
+
+  /// Whether the files of a bucket of an append-only table keep the order of
+  /// their rows. True unless set.
+  static constexpr const char* kBucketAppendOrdered = "bucket-append-ordered";
+
+  /// Whether files of an append-only table may write some of the columns of
+  /// rows that other files hold.
+  static constexpr const char* kDataEvolutionEnabled = "data-evolution.enabled";
+
+  /// Whether a table writer only writes. By default a writer also compacts: it
+  /// flushes the new rows to new files, and then merges them with the existing
+  /// files of the bucket, so that reads have fewer files to merge. If true, the
+  /// writer adds the new files only, and leaves compactions and snapshot
+  /// expiration to a dedicated compaction job. That keeps writes fast, and lets
+  /// several jobs write to a table that one job compacts. False unless set.
+  static constexpr const char* kWriteOnly = "write-only";
+
+  /// Older name of kWriteOnly: whether a table writer skips the compactions
+  /// above. It does not tell how compactions run. Applies only if kWriteOnly is
+  /// not set, as in Paimon Java.
+  static constexpr const char* kWriteCompactionSkip = "write.compaction-skip";
+
+  /// Whether the data files of a primary-key table leave out the _KEY_
+  /// columns, which copy columns of the table.
+  static constexpr const char* kDataFileThinMode = "data-file.thin-mode";
+
+  /// Stats mode of the columns that do not set one with fieldStatsMode():
+  /// 'none', 'counts', 'full' or 'truncate(<length>)'. 'truncate(16)' unless
+  /// set.
+  static constexpr const char* kMetadataStatsMode = "metadata.stats-mode";
+
+  /// Number of first columns of data files that collect stats. All unless
+  /// set.
+  static constexpr const char* kMetadataStatsKeepFirstNColumns =
+      "metadata.stats-keep-first-n-columns";
+
+  /// Whether a primary-key table is a chain table, whose compactions keep
+  /// DELETE rows in every level.
+  static constexpr const char* kChainTableEnabled = "chain-table.enabled";
+
+  /// Size of the memory that buffers the rows of a primary-key table that
+  /// writes take, a memory size.
+  static constexpr const char* kWriteBufferSize = "write-buffer-size";
+
+  /// Size of data files at which writes start new files, a memory size.
+  static constexpr const char* kTargetFileSize = "target-file-size";
+
+  /// Number of sorted runs of a bucket from which universal compaction compacts
+  /// the bucket. 5 unless set.
+  static constexpr const char* kNumSortedRunCompactionTrigger =
+      "num-sorted-run.compaction-trigger";
+
+  /// Number of levels of a bucket. One more than kNumSortedRunCompactionTrigger
+  /// unless set.
+  static constexpr const char* kNumLevels = "num-levels";
+
+  /// Total size of the sorted runs above the oldest one, in percent of the size
+  /// of the oldest one, above which universal compaction compacts them all. 200
+  /// unless set.
+  static constexpr const char* kCompactionMaxSizeAmplificationPercent =
+      "compaction.max-size-amplification-percent";
+
+  /// How much larger, in percent, a sorted run may be than the newer runs that
+  /// universal compaction picks, for it to pick the run too. 1 unless set.
+  static constexpr const char* kCompactionSizeRatio = "compaction.size-ratio";
+
+  /// Whether a compaction compacts the files of level 0 when universal
+  /// compaction picks no files.
+  static constexpr const char* kCompactionForceUpLevel0 =
+      "compaction.force-up-level-0";
+
+  /// First off-peak hour of the day, from 0 to 23, or -1 for no off-peak hours.
+  /// -1 unless set.
+  static constexpr const char* kCompactionOffPeakStartHour =
+      "compaction.offpeak.start.hour";
+
+  /// Hour of the day at which the off-peak hours end, from 0 to 23, or -1 for
+  /// no off-peak hours. -1 unless set.
+  static constexpr const char* kCompactionOffPeakEndHour =
+      "compaction.offpeak.end.hour";
+
+  /// Percentage points that add to kCompactionSizeRatio in the off-peak hours.
+  /// 0 unless set.
+  static constexpr const char* kCompactionOffPeakRatio =
+      "compaction.offpeak-ratio";
+
+  /// Time after a full compaction from which the next compaction is full, a
+  /// duration. No limit unless set.
+  static constexpr const char* kCompactionOptimizationInterval =
+      "compaction.optimization-interval";
+
+  /// Total size of the files of a bucket below which a compaction is full, a
+  /// memory size.
+  static constexpr const char* kCompactionTotalSizeThreshold =
+      "compaction.total-size-threshold";
+
+  /// Size of the files of a bucket below the highest level above which a
+  /// compaction is full, a memory size.
+  static constexpr const char* kCompactionIncrementalSizeThreshold =
+      "compaction.incremental-size-threshold";
+
+  /// Whether a compaction rewrites every file that it picks, and a full
+  /// compaction rewrites the files of the highest level alone.
+  static constexpr const char* kCompactionForceRewriteAllFiles =
+      "compaction.force-rewrite-all-files";
+
+  /// Time after which rows expire, a duration. Compactions of Paimon Java drop
+  /// the expired rows.
+  static constexpr const char* kRecordLevelExpireTime =
+      "record-level.expire-time";
 
   /// Returns the name of the option that sets the aggregate function of
   /// 'column' in an aggregation table, 'fields.<column>.aggregate-function'.
@@ -128,6 +266,10 @@ class PaimonTableOptions {
   /// 'fields.<column>.ts-field'.
   static std::string fieldTsField(std::string_view column);
 
+  /// Returns the name of the option that sets the stats mode of 'column',
+  /// 'fields.<column>.stats-mode'. Its value is as of kMetadataStatsMode.
+  static std::string fieldStatsMode(std::string_view column);
+
   /// Parses 'value' of the boolean option 'key': 'true' or 'false' in any
   /// capitalization.
   static bool parseBoolean(std::string_view key, std::string_view value);
@@ -151,6 +293,18 @@ class PaimonTableOptions {
   /// any capitalization. A value without a unit is in bytes. For example,
   /// '256 mb' is 268,435,456 bytes.
   static int64_t parseMemorySize(std::string_view key, std::string_view value);
+
+  /// Parses 'value' of the duration option 'key' as Paimon Java's
+  /// TimeUtils.parseDuration does, and returns it in milliseconds, as Java's
+  /// Duration.toMillis() does: rounded down. The value is decimal digits, then
+  /// a unit, with optional whitespace around and between them. The units are
+  /// 'd', 'day' or 'days', 'h', 'hour' or 'hours', 'min', 'm', 'minute' or
+  /// 'minutes', 's', 'sec', 'secs', 'second' or 'seconds', 'ms', 'milli',
+  /// 'millis', 'millisecond' or 'milliseconds', 'µs', 'micro', 'micros',
+  /// 'microsecond' or 'microseconds', and 'ns', 'nano', 'nanos', 'nanosecond'
+  /// or 'nanoseconds', in any capitalization. A value without a unit is in
+  /// milliseconds. For example, '30 min' is 1,800,000 milliseconds.
+  static int64_t parseDuration(std::string_view key, std::string_view value);
 
   /// Splits 'value' of a list option at commas as Java's String.split(",")
   /// does: drops trailing empty fields, and returns a value without commas

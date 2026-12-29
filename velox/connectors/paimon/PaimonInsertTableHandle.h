@@ -26,8 +26,11 @@
 #include "velox/common/compression/Compression.h"
 #include "velox/connectors/Connector.h"
 #include "velox/connectors/paimon/PaimonBucketFunction.h"
+#include "velox/connectors/paimon/PaimonCommitMessage.h"
 #include "velox/connectors/paimon/PaimonConstants.h"
+#include "velox/connectors/paimon/PaimonKeyComparator.h"
 #include "velox/connectors/paimon/PaimonSpecialFields.h"
+#include "velox/connectors/paimon/PaimonTableHandle.h"
 #include "velox/connectors/paimon/PaimonTableOptions.h"
 #include "velox/dwio/common/Options.h"
 
@@ -52,6 +55,12 @@ class PaimonWriteRestore : public ISerializable {
     /// Largest sequence number of the existing files of the bucket, or -1 if
     /// the bucket has none. New files take the next sequence numbers.
     int64_t maxSequenceNumber{-1};
+
+    /// Data files of the bucket, which the compactions of the write read and
+    /// rewrite with the files that the write adds. Empty if the bucket has
+    /// none. Writes that compact fail for a bucket that has files, by
+    /// 'maxSequenceNumber', but none here.
+    std::vector<PaimonCommitMessage::DataFile> dataFiles{};
   };
 
   virtual ~PaimonWriteRestore() = default;
@@ -69,7 +78,7 @@ class PaimonWriteRestore : public ISerializable {
 /// Insert table handle for writes to a Paimon table. Holds the schema of the
 /// table and its options, which it parses with Paimon Java's defaults and
 /// checks. Writes support append-only tables with unaware or fixed buckets,
-/// in Parquet and Nimble files.
+/// and primary-key tables with fixed buckets, in Parquet and Nimble files.
 ///
 /// The engine checks NOT NULL columns, which core::InsertTableHandle takes, and
 /// replaces nulls with the default values of columns, as Paimon Java's
@@ -119,7 +128,7 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
 
     /// Size in bytes at which a data file rolls over to the next, from the
     /// 'target-file-size' option, which defaults to 256 MB for append-only
-    /// tables.
+    /// tables and 128 MB for primary-key tables.
     int64_t targetFileSize{kDefaultTargetFileSize};
 
     /// The 'partition.default-name' option: the partition value of a path for
@@ -163,8 +172,163 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
     /// option of the column if set, or else 'none' for each column after the
     /// first 'metadata.stats-keep-first-n-columns' columns unless that option
     /// is -1, or else the 'metadata.stats-mode' option, which defaults to
-    /// 'truncate(16)'.
+    /// 'truncate(16)'. The data files of a primary-key table have other
+    /// columns before those of the table, which
+    /// PrimaryKeyOptions::keyStatsModes tells about.
     std::vector<ColumnStatsMode> statsModes;
+
+    /// Write settings of a primary-key table, parsed from the table options
+    /// as Paimon Java's CoreOptions does.
+    struct PrimaryKeyOptions {
+      /// The primary key columns but the partition columns, in the order of
+      /// the primary key. They are columns of the table, never the
+      /// _SEQUENCE_NUMBER and _VALUE_KIND columns that data files add. The
+      /// rows of a data file are sorted by them, and the file copies them to
+      /// _KEY_<column> columns unless 'thinMode'.
+      std::vector<std::string> keys;
+
+      /// How the rows of a key merge, as merge-on-read merges them.
+      PaimonTableHandle::MergeOptions mergeOptions;
+
+      /// The 'rowkind.field' option: the VARCHAR column whose values, '+I',
+      /// '-U', '+U' or '-D' in any capitalization, are the row kinds of the
+      /// rows. A table needs it to take a changelog that tells the change of
+      /// each row in a column, such as the rows of a CDC source, whose
+      /// UPDATE_BEFORE and DELETE rows retract the rows of their keys.
+      /// Without it, Paimon Java takes the row kind that each row of the
+      /// engine carries, as a Flink row does. Velox rows carry none, so every
+      /// row is an INSERT, which merges with the other rows of its key by
+      /// 'mergeOptions', e.g. replaces them in a deduplicate table.
+      std::optional<std::string> rowKindField;
+
+      /// The 'ignore-update-before' option: whether writes drop UPDATE_BEFORE
+      /// rows. MergeOptions::ignoreDelete drops DELETE rows too. A changelog
+      /// writes an update as an UPDATE_BEFORE row with the old values and an
+      /// UPDATE_AFTER row with the new values. Dropping the first loses
+      /// nothing when the second alone gives the merged row, as in a
+      /// deduplicate table, where it replaces the row. It also lets a
+      /// changelog into partial-update and first-row tables, which fail on
+      /// UPDATE_BEFORE rows by default, and into aggregation tables whose
+      /// functions cannot retract values.
+      bool ignoreUpdateBefore{false};
+
+      /// The 'data-file.thin-mode' option: whether data files leave out the
+      /// _KEY_<column> columns. A data file otherwise has each key column
+      /// twice, as _KEY_<column> and as the column of the table. Paimon Java
+      /// and Velox readers read the keys from the columns of the table either
+      /// way, matched by field ID, so thin mode only saves the bytes of the
+      /// copies and needs no index of the keys.
+      bool thinMode{false};
+
+      /// The 'write-buffer-size' option: the bytes of rows that a writer
+      /// buffers before it merges them and writes them to data files. The
+      /// rows of a key in the buffer merge into one row, whose row kind the
+      /// merge engine gives, e.g. a deduplicate table keeps the last row with
+      /// its row kind. A merged DELETE row stays in the data file, to delete
+      /// the rows of its key in older files when readers merge the files.
+      /// The rows of a key in different flushes of the buffer stay in
+      /// different files.
+      int64_t writeBufferSize{int64_t{256} << 20};
+
+      /// Stats mode of each column of 'keys', in order, as Paimon Java's
+      /// StatsCollectorFactories picks them for the key statistics of a data
+      /// file. A data file has the columns _KEY_<column>... unless
+      /// 'thinMode', _SEQUENCE_NUMBER, _VALUE_KIND and the columns of the
+      /// table. Its metadata has key statistics, of the _KEY_ columns or with
+      /// 'thinMode' of the key columns of the table, and value statistics of
+      /// the columns of the table, which take 'statsModes'. So a key column
+      /// has both. Without 'thinMode', the file collects them from the two
+      /// copies of the column, whose modes may differ, e.g. 'truncate(128)'
+      /// for the _KEY_ copy and 'statsModes' for the column of the table.
+      /// _SEQUENCE_NUMBER and _VALUE_KIND have no statistics: the metadata has
+      /// the range of the sequence numbers and the number of DELETE and
+      /// UPDATE_BEFORE rows instead.
+      ///
+      /// The _KEY_ columns take 'truncate(128)', and with 'thinMode' so do
+      /// the key columns of the table unless their
+      /// 'fields.<column>.stats-mode' option is set, without counting towards
+      /// 'metadata.stats-keep-first-n-columns', as Paimon Java picks them for
+      /// files of every format but Avro, which Paimon writes do not support.
+      std::vector<ColumnStatsMode> keyStatsModes;
+
+      /// Settings of the compactions of the buckets of a primary-key table,
+      /// parsed from the table options as Paimon Java's CoreOptions does.
+      struct Compaction {
+        /// PaimonTableOptions::kWriteOnly, or its older name
+        /// kWriteCompactionSkip: whether the writers only add new files to the
+        /// buckets that they write. Unless true, they also compact the buckets
+        /// with these settings. If true, dedicated compaction jobs do.
+        bool writeOnly{false};
+
+        /// The 'num-sorted-run.compaction-trigger' option: the number of
+        /// sorted runs of a bucket from which universal compaction compacts
+        /// the bucket.
+        int32_t numSortedRunCompactionTrigger{5};
+
+        /// The 'num-levels' option: the number of levels of a bucket. Defaults
+        /// to one more than 'numSortedRunCompactionTrigger', so that
+        /// compactions output above level 0.
+        int32_t numLevels{6};
+
+        /// The 'compaction.max-size-amplification-percent' option: the total
+        /// size of the sorted runs above the oldest one, in percent of the
+        /// size of the oldest one, above which universal compaction compacts
+        /// them all.
+        int32_t maxSizeAmplificationPercent{200};
+
+        /// The 'compaction.size-ratio' option: how much larger, in percent,
+        /// a sorted run may be than the newer runs that universal compaction
+        /// picks, for universal compaction to pick it too.
+        int32_t sizeRatio{1};
+
+        /// The 'compaction.force-up-level-0' option: whether a compaction
+        /// compacts the files of level 0 when universal compaction picks no
+        /// files.
+        bool forceUpLevel0{false};
+
+        /// The 'compaction.offpeak.start.hour' and
+        /// 'compaction.offpeak.end.hour' options: the off-peak hours of the
+        /// day, from the start hour to the end hour, or -1 if unset.
+        int32_t offPeakStartHour{-1};
+        int32_t offPeakEndHour{-1};
+
+        /// The 'compaction.offpeak-ratio' option: the ratio that adds to
+        /// 'sizeRatio' in the off-peak hours.
+        int32_t offPeakRatio{0};
+
+        /// The 'compaction.optimization-interval' option, in milliseconds:
+        /// the time after a full compaction from which the next compaction
+        /// is full.
+        std::optional<int64_t> optimizationIntervalMs{};
+
+        /// The 'compaction.total-size-threshold' option: the total bytes of
+        /// the files of a bucket below which a compaction is full.
+        std::optional<int64_t> totalSizeThreshold{};
+
+        /// The 'compaction.incremental-size-threshold' option: the bytes of
+        /// the files of a bucket below the highest level above which a
+        /// compaction is full.
+        std::optional<int64_t> incrementalSizeThreshold{};
+
+        /// The 'compaction.force-rewrite-all-files' option: whether a
+        /// compaction rewrites every file it picks, and a full compaction
+        /// rewrites the files of the highest level alone.
+        bool forceRewriteAllFiles{false};
+
+        /// The 'chain-table.enabled' option: whether the table is a chain
+        /// table, whose compactions keep DELETE and UPDATE_BEFORE rows in
+        /// every level, as Paimon Java's do.
+        bool keepDeletes{false};
+
+        bool operator==(const Compaction& other) const = default;
+      };
+
+      /// Settings of compactions.
+      Compaction compaction;
+    };
+
+    /// Write settings of a primary-key table, unset for an append-only table.
+    std::optional<PrimaryKeyOptions> primaryKeyOptions;
 
     /// An index of the values of a column of a data file, which a
     /// 'file-index.<type>.columns' option asks for, and the
@@ -241,12 +405,13 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
     bool dataEvolution{false};
 
     /// Whether a write asks the PaimonWriteRestore about the buckets it
-    /// writes, as Paimon Java's BucketedAppendFileStoreWrite restores them.
-    /// With the 'bucket-append-ordered' option true, the default, each
-    /// fixed bucket is an ordered log whose new files continue the sequence
-    /// numbers of its existing files, so writes to fixed buckets restore them
-    /// unless they overwrite. With it false, the order of the files of a
-    /// bucket does not matter, and writes restore them unless the
+    /// writes, as Paimon Java's writers restore them. Each fixed bucket of a
+    /// primary-key table, and with the 'bucket-append-ordered' option true,
+    /// the default, each fixed bucket of an append-only table, is an ordered
+    /// log whose new files continue the sequence numbers of its existing
+    /// files, so writes to these buckets restore them unless they overwrite.
+    /// With the option false, the order of the files of a bucket of an
+    /// append-only table does not matter, and writes restore them unless the
     /// 'write-only' option is true, overwrites included.
     bool restoreBuckets{false};
   };
@@ -277,6 +442,11 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
   /// the overwrite.
   /// @param restore Tells the write about the existing files of the buckets
   /// it writes. Must be set if WriteOptions::restoreBuckets is true.
+  /// @param schemas The table schemas by ID that compactions need to read the
+  /// existing data files, some of which may have been written before the table
+  /// changed its schema. Empty if all files have the current schema,
+  /// 'schemaId'. Otherwise has the schema of every file, and the current one,
+  /// whose columns are 'rowType' with 'fieldIds'.
   PaimonInsertTableHandle(
       std::string tablePath,
       int64_t schemaId,
@@ -288,7 +458,8 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
       std::vector<std::string> primaryKeys,
       std::unordered_map<std::string, std::string> options,
       bool overwrite,
-      std::shared_ptr<const PaimonWriteRestore> restore);
+      std::shared_ptr<const PaimonWriteRestore> restore,
+      std::unordered_map<int64_t, PaimonTableHandle::Schema> schemas);
 
   const std::string& tablePath() const {
     return tablePath_;
@@ -305,6 +476,11 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
   const std::vector<PaimonFieldId>& fieldIds() const {
     return fieldIds_;
   }
+
+  /// Returns the comparator of the keys of the primary-key table, which data
+  /// files hold as their min and max keys. Must not be called for an
+  /// append-only table.
+  PaimonKeyComparator keyComparator() const;
 
   /// Returns the Paimon precision of the TIMESTAMP column 'name'.
   int32_t timestampPrecision(const std::string& name) const;
@@ -332,6 +508,13 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
   /// Returns the PaimonWriteRestore, or nullptr if there is none.
   const std::shared_ptr<const PaimonWriteRestore>& restore() const {
     return restore_;
+  }
+
+  /// Table schemas by ID that the existing data files were written with, and
+  /// the current one. Empty if all files have schema schemaId().
+  const std::unordered_map<int64_t, PaimonTableHandle::Schema>& schemas()
+      const {
+    return schemas_;
   }
 
   const WriteOptions& writeOptions() const {
@@ -381,6 +564,8 @@ class PaimonInsertTableHandle final : public ConnectorInsertTableHandle {
   const bool overwrite_;
   // Existing state of the buckets the write writes, or nullptr.
   const std::shared_ptr<const PaimonWriteRestore> restore_;
+  // Value of schemas().
+  const std::unordered_map<int64_t, PaimonTableHandle::Schema> schemas_;
   // Write settings parsed from 'options_'.
   const WriteOptions writeOptions_;
 };
