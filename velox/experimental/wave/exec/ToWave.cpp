@@ -92,8 +92,8 @@ Value CompileState::toValue(const core::FieldAccessTypedExpr& field) {
   } else {
     auto name = field.name();
     static std::vector<exec::ExprPtr> empty;
-    exec::ExprPtr newExpr =
-        std::make_shared<exec::FieldReference>(field.type(), empty, name);
+    exec::ExprPtr newExpr = std::make_shared<exec::FieldReference>(
+        field.type(), empty, name, field.tag());
     expr = newExpr.get();
     fieldToExpr_[name] = std::move(newExpr);
   }
@@ -214,6 +214,18 @@ bool CompileState::compile() {
       constantResults.emplace_back(i, op->constant->variantAt(0));
     }
   }
+  // A last operator that takes device batches, e.g. the PartitionedOutput of
+  // a Wave shuffle, is replaced by a sink of the WaveDriver.
+  std::unique_ptr<WaveOutputSink> outputSink;
+  if (operatorIndex + 1 == operators.size()) {
+    if (auto* provider =
+            dynamic_cast<WaveSinkProvider*>(operators[operatorIndex])) {
+      outputSink = provider->makeWaveSink();
+      if (outputSink != nullptr) {
+        ++operatorIndex;
+      }
+    }
+  }
   auto waveOpUnique = std::make_unique<WaveDriver>(
       driver_.driverCtx(),
       outputType,
@@ -225,6 +237,7 @@ bool CompileState::compile() {
       std::move(constantResults),
       runtime_);
   auto waveOp = waveOpUnique.get();
+  waveOp->setOutputSink(std::move(outputSink));
   waveOp->initialize();
   std::vector<std::unique_ptr<exec::Operator>> added;
   added.push_back(std::move(waveOpUnique));
@@ -264,11 +277,17 @@ bool AggregateRegistry::registerGenerator(
 
 const AggregateGenerator* AggregateRegistry::getGenerator(
     const AggregateUpdate& update) {
-  auto it = generators_.find(update.name);
-  if (it == generators_.end()) {
+  const auto* generator = findGenerator(update.name);
+  if (generator == nullptr) {
     VELOX_USER_FAIL("No aggregate {}", update.name);
   }
-  return it->second.get();
+  return generator;
+}
+
+const AggregateGenerator* AggregateRegistry::findGenerator(
+    std::string_view name) const {
+  auto it = generators_.find(std::string(name));
+  return it == generators_.end() ? nullptr : it->second.get();
 }
 
 void registerWave() {
