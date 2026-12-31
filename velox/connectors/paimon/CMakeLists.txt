@@ -25,7 +25,7 @@ velox_add_library(
   PaimonRowKind.h
 )
 
-velox_link_libraries(velox_paimon_split velox_connector velox_dwio_common fmt::fmt)
+velox_link_libraries(velox_paimon_split velox_connector velox_dwio_common velox_encode fmt::fmt)
 
 velox_add_library(velox_paimon_column_handle PaimonColumnHandle.cpp HEADERS PaimonColumnHandle.h)
 
@@ -78,6 +78,10 @@ velox_link_libraries(
   velox_exception
 )
 
+velox_add_library(velox_paimon_key_comparator PaimonKeyComparator.cpp HEADERS PaimonKeyComparator.h)
+
+velox_link_libraries(velox_paimon_key_comparator velox_paimon_binary_row velox_type velox_exception)
+
 velox_add_library(velox_paimon_commit_message PaimonCommitMessage.cpp HEADERS PaimonCommitMessage.h)
 
 velox_link_libraries(
@@ -88,25 +92,50 @@ velox_link_libraries(
   velox_exception
 )
 
+velox_add_library(velox_paimon_data_file PaimonDataFile.cpp HEADERS PaimonDataFile.h)
+
+velox_link_libraries(
+  velox_paimon_data_file
+  velox_paimon_commit_message
+  velox_paimon_split
+  velox_common_config
+  velox_dwio_common
+  velox_exception
+  velox_file
+  fmt::fmt
+  glog::glog
+)
+
 velox_add_library(velox_paimon_chars PaimonChars.cpp HEADERS PaimonChars.h)
 velox_link_libraries(velox_paimon_chars velox_vector velox_exception)
 velox_add_library(
   velox_paimon_compaction
+  compact/AppendCompactManager.cpp
+  compact/CompactRewriter.cpp
   compact/CompactStrategy.cpp
+  compact/CompactTask.cpp
+  compact/CompactionResult.cpp
   compact/IntervalPartition.cpp
-  compact/KeyComparator.cpp
   compact/Levels.cpp
+  compact/MergeCompactManager.cpp
   HEADERS
+  compact/AppendCompactManager.h
+  compact/CompactManager.h
+  compact/CompactRewriter.h
   compact/CompactStrategy.h
+  compact/CompactTask.h
+  compact/CompactionResult.h
   compact/IntervalPartition.h
-  compact/KeyComparator.h
   compact/Levels.h
+  compact/MergeCompactManager.h
 )
 
 velox_link_libraries(
   velox_paimon_compaction
-  velox_paimon_binary_row
   velox_paimon_commit_message
+  velox_paimon_insert_table_handle
+  velox_paimon_key_comparator
+  velox_time
   velox_type
   velox_exception
 )
@@ -158,6 +187,10 @@ velox_link_libraries(
   Folly::folly
 )
 
+velox_add_library(velox_paimon_type PaimonType.cpp HEADERS PaimonType.h)
+
+velox_link_libraries(velox_paimon_type velox_paimon_binary_row velox_type velox_exception fmt::fmt)
+
 velox_add_library(
   velox_paimon_insert_table_handle
   PaimonInsertTableHandle.cpp
@@ -169,11 +202,14 @@ velox_link_libraries(
   velox_paimon_insert_table_handle
   velox_paimon_binary_row
   velox_paimon_bucket_function
+  velox_paimon_commit_message
   velox_paimon_java
+  velox_paimon_key_comparator
   velox_paimon_special_fields
   velox_paimon_split
   velox_paimon_table_handle
   velox_paimon_table_options
+  velox_paimon_type
   velox_common_compression
   velox_connector
   velox_dwio_common
@@ -258,6 +294,7 @@ velox_link_libraries(
 
 velox_add_library(
   velox_paimon_connector
+  PaimonAppendOnlyWriter.cpp
   PaimonCast.cpp
   PaimonColumnsCaster.cpp
   PaimonConnector.cpp
@@ -269,9 +306,14 @@ velox_add_library(
   PaimonMergeSplitReader.cpp
   PaimonMergeStream.cpp
   PaimonMergeTreeWriter.cpp
+  PaimonRecordWriter.cpp
   PaimonSchemaEvolution.cpp
   PaimonSplitReader.cpp
+  compact/AppendFileReader.cpp
+  compact/InlineCompactor.cpp
+  compact/MergeTreeReader.cpp
   HEADERS
+  PaimonAppendOnlyWriter.h
   PaimonCast.h
   PaimonColumnsCaster.h
   PaimonConfig.h
@@ -284,8 +326,12 @@ velox_add_library(
   PaimonMergeSplitReader.h
   PaimonMergeStream.h
   PaimonMergeTreeWriter.h
+  PaimonRecordWriter.h
   PaimonSchemaEvolution.h
   PaimonSplitReader.h
+  compact/AppendFileReader.h
+  compact/InlineCompactor.h
+  compact/MergeTreeReader.h
 )
 
 velox_link_libraries(
@@ -293,6 +339,8 @@ velox_link_libraries(
   velox_paimon_bucket_function
   velox_paimon_chars
   velox_paimon_commit_message
+  velox_paimon_compaction
+  velox_paimon_data_file
   velox_paimon_file_index
   velox_paimon_insert_table_handle
   velox_paimon_java
@@ -305,6 +353,7 @@ velox_link_libraries(
   velox_file_connector
   velox_hive_connector
   velox_dwio_common
+  velox_expression
   velox_casts
   velox_time
   velox_functions_utf8_utils

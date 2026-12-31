@@ -17,6 +17,7 @@
 
 #include <gtest/gtest.h>
 
+#include "velox/common/base/tests/GTestUtils.h"
 #include "velox/type/Filter.h"
 #include "velox/vector/tests/utils/VectorTestBase.h"
 
@@ -113,6 +114,35 @@ TEST_F(PaimonColumnsCasterTest, filterOnlyColumn) {
   EXPECT_FALSE(b->projectOut());
   EXPECT_EQ(b->channel(), 5);
   EXPECT_NE(b->filter(), nullptr);
+}
+
+// The output type can end with the positions of the rows in the file, which the
+// row reader returns and the scan does not read. The rows that pass the filters
+// keep theirs.
+TEST_F(PaimonColumnsCasterTest, rowNumbers) {
+  const auto scanSpec = readAll(ROW({{"a", BIGINT()}, {"b", INTEGER()}}));
+  scanSpec->childByName("b")->setFilter(
+      std::make_shared<common::BigintRange>(1, 4, /*nullAllowed=*/false));
+  const auto outputType =
+      ROW({{"a", BIGINT()}, {"b", INTEGER()}, {"row_number", BIGINT()}});
+  const PaimonColumnsCaster caster(castB(), *scanSpec, outputType);
+  EXPECT_EQ(*caster.inputType(), *ROW({"a", "b", "row_number"}, BIGINT()));
+
+  const auto fileBatch = makeFileBatch();
+  test::assertEqualVectors(
+      makeRowVector(
+          outputType->names(),
+          {makeFlatVector<int64_t>({1, 2}),
+           makeFlatVector<int32_t>({4, 1}),
+           makeFlatVector<int64_t>({10, 12})}),
+      caster.cast(
+          *makeRowVector(
+              outputType->names(),
+              {fileBatch->childAt(0),
+               fileBatch->childAt(1),
+               makeFlatVector<int64_t>({10, 12, 15})}),
+          pool()));
+  VELOX_ASSERT_THROW(caster.cast(*fileBatch, pool()), "(2 vs. 3)");
 }
 
 } // namespace

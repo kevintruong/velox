@@ -36,7 +36,9 @@ class PaimonColumnsCaster {
  public:
   /// 'scanSpec' is the ScanSpec of the scan, which must outlive this object.
   /// 'outputType' is the type of the batches the reader returns, whose columns
-  /// have the channels of 'scanSpec'.
+  /// have the channels of 'scanSpec'. It can also have the column of the
+  /// positions of the rows in the file that the row reader returns, which the
+  /// casts keep.
   PaimonColumnsCaster(
       std::vector<PaimonSchemaEvolution::CastColumn> columns,
       common::ScanSpec& scanSpec,

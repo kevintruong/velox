@@ -15,6 +15,8 @@
  */
 #include "velox/connectors/paimon/PaimonSplitReader.h"
 
+#include <folly/container/F14Set.h>
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <limits>
@@ -24,23 +26,23 @@
 #include "velox/connectors/common/FileDataSource.h"
 #include "velox/connectors/paimon/PaimonColumnsCaster.h"
 #include "velox/connectors/paimon/PaimonSchemaEvolution.h"
+#include "velox/core/Expressions.h"
 #include "velox/dwio/common/BufferUtil.h"
+#include "velox/dwio/common/MetadataFilter.h"
 #include "velox/dwio/common/Mutation.h"
+#include "velox/dwio/common/ScanSpec.h"
 #include "velox/dwio/common/Statistics.h"
+#include "velox/expression/ExprConstants.h"
+#include "velox/expression/ExprUtils.h"
 #include "velox/vector/ComplexVector.h"
 #include "velox/vector/DecodedVector.h"
 
 namespace facebook::velox::connector::paimon {
 namespace {
 
-// Table handle of the merge reads, which read the merge columns of a file with
-// no filters. Columns missing from the file read as nulls.
-//
-// TODO: Pass the subfield filters and the remaining filter conjuncts on primary
-// key columns to the merge reads, so they skip rows and files as Paimon Java's
-// merge reads do when files overlap. Filters on other columns must not apply
-// before the merge, since dropping the latest row of a key would return an
-// older row instead.
+// Table handle of the merge reads, which read the merge columns of a file.
+// Columns missing from the file read as nulls. The reads take their filters
+// from their ScanSpecs and metadata filters, which openMergeStreams() builds.
 class MergeTableHandle final : public connector::FileTableHandle {
  public:
   MergeTableHandle(
@@ -245,6 +247,243 @@ std::vector<PaimonFieldId> mergeColumnFieldIds(
   return fieldIds;
 }
 
+// Fails if 'reader' and the metadata of 'dataFile' count different numbers of
+// rows. Checks nothing if the reader does not count rows. The merge sizes the
+// row selection of a file by the count in its metadata, and a read that skips
+// rows cannot count the rows of the file itself.
+void checkNumRows(
+    const dwio::common::Reader& reader,
+    const PaimonDataFile& dataFile) {
+  if (const auto numRows = reader.numberOfRows()) {
+    VELOX_USER_CHECK_EQ(
+        *numRows,
+        dataFile.rowCount,
+        "Paimon data file row count must match its metadata: {}",
+        dataFile.path);
+  }
+}
+
+// Returns the type of the batches of a merge read of the columns 'type':
+// 'type', and then the positions of the rows in the file if 'filtered'.
+RowTypePtr mergeReadType(const RowTypePtr& type, bool filtered) {
+  if (!filtered) {
+    return type;
+  }
+  auto names = type->names();
+  auto types = type->children();
+  names.emplace_back(PaimonMergeStream::kRowNumberColumn);
+  types.emplace_back(BIGINT());
+  return ROW(std::move(names), std::move(types));
+}
+
+// Reads the columns of 'layout' from 'dataFile', a primary-key file to merge.
+// If 'filtered', returns only the rows that pass the filters of 'scanSpec' and
+// of the metadata filter of prepareSplit(), with their positions in the file in
+// the PaimonMergeStream::kRowNumberColumn column.
+class MergeFileReader final : public PaimonFileReader {
+ public:
+  MergeFileReader(
+      const PaimonDataFile& dataFile,
+      const std::shared_ptr<const connector::FileConnectorSplit>& fileSplit,
+      const connector::FileTableHandlePtr& tableHandle,
+      std::vector<PaimonFieldId> fieldIds,
+      std::optional<TimestampPrecision> timestampPrecision,
+      const std::unordered_map<std::string, connector::FileColumnHandlePtr>*
+          partitionKeys,
+      const ConnectorQueryCtx* connectorQueryCtx,
+      const std::shared_ptr<const connector::FileConfig>& fileConfig,
+      const std::shared_ptr<io::IoStatistics>& dataIoStats,
+      const std::shared_ptr<io::IoStatistics>& metadataIoStats,
+      const std::shared_ptr<IoStats>& ioStats,
+      FileHandleFactory* fileHandleFactory,
+      folly::Executor* ioExecutor,
+      const std::shared_ptr<common::ScanSpec>& scanSpec,
+      std::shared_ptr<const PaimonMergeLayout> layout,
+      bool filtered)
+      : PaimonFileReader(
+            fileSplit,
+            tableHandle,
+            /*fileColumns=*/layout->type,
+            std::move(fieldIds),
+            timestampPrecision,
+            partitionKeys,
+            connectorQueryCtx,
+            fileConfig,
+            /*readerOutputType=*/mergeReadType(layout->type, filtered),
+            dataIoStats,
+            metadataIoStats,
+            ioStats,
+            fileHandleFactory,
+            ioExecutor,
+            scanSpec),
+        dataFile_(dataFile),
+        layout_(std::move(layout)) {
+    if (filtered) {
+      baseRowReaderOpts_.setRowNumberColumnInfo(
+          dwio::common::RowNumberColumnInfo{
+              .insertPosition = layout_->type->size(),
+              .name = std::string(PaimonMergeStream::kRowNumberColumn)});
+    }
+  }
+
+  void prepareSplit(
+      std::shared_ptr<common::MetadataFilter> metadataFilter,
+      dwio::common::RuntimeStats& runtimeStats,
+      const folly::F14FastMap<std::string, std::string>& fileReadOps) override {
+    prepareFile(std::move(metadataFilter), runtimeStats, fileReadOps, [this] {
+      checkNumRows(*baseReader_, dataFile_);
+      // A file without rows has no key to misread.
+      if (dataFile_.rowCount > 0) {
+        checkRequiredColumns();
+      }
+    });
+  }
+
+ private:
+  // Fails if the file lacks a primary key or system column. Runs before file
+  // statistics can skip the file: a missing key reads as nulls, which a key
+  // filter rejects, so the scan would return older rows of its keys. Sequence
+  // fields may be missing, as a schema change can add them.
+  void checkRequiredColumns() const {
+    const auto& fileType = baseReader_->rowType();
+    const auto checkColumn = [&](column_index_t channel) {
+      const auto& name = layout_->type->nameOf(channel);
+      VELOX_USER_CHECK(
+          fileType->containsChild(name),
+          "Paimon primary-key file must have a non-null {} column: {}",
+          name,
+          fileSplit_->filePath);
+    };
+    for (column_index_t i = 0; i < layout_->numKeys; ++i) {
+      checkColumn(i);
+    }
+    checkColumn(layout_->sequenceNumberChannel());
+    checkColumn(layout_->valueKindChannel());
+  }
+
+  // File the reader reads. Must outlive the reader.
+  const PaimonDataFile& dataFile_;
+  // Columns the merge reads, among them those that the file must have.
+  const std::shared_ptr<const PaimonMergeLayout> layout_;
+};
+
+// Returns the filters of 'scanSpec', the ScanSpec of the scan, on the primary
+// keys of 'tableHandle' that are not partition columns. Merges can apply them
+// to the rows they read, as Paimon Java and Paimon C++ do: the rows of a key
+// pass or fail them together. A filter on another column could drop the latest
+// row of a key and expose an older one.
+//
+// TODO: Merge the files by section, a group of files whose key ranges overlap,
+// as partitionIntervals() makes them for compactions. Then apply every filter
+// to a section with one sorted run, where each key has one row, as Paimon Java
+// and Paimon C++ do.
+common::SubfieldFilters keyFilters(
+    const PaimonTableHandle& tableHandle,
+    const common::ScanSpec& scanSpec) {
+  common::SubfieldFilters filters;
+  for (const auto& key : tableHandle.nonPartitionPrimaryKeys()) {
+    const auto* spec = scanSpec.childByName(key);
+    if (spec == nullptr || spec->filter() == nullptr) {
+      continue;
+    }
+    filters.emplace(
+        std::move(*common::Subfield::create(key)), spec->filter()->clone());
+  }
+  return filters;
+}
+
+// Adds the names of the input columns 'expr' reads to 'columns'. Lambda
+// parameters count as columns, which can only keep a conjunct from the merge
+// reads.
+void collectInputColumns(
+    const core::ITypedExpr& expr,
+    folly::F14FastSet<std::string>& columns) {
+  if (expr.isFieldAccessKind()) {
+    const auto* field = expr.asUnchecked<core::FieldAccessTypedExpr>();
+    if (field->isInputColumn()) {
+      columns.insert(field->name());
+      return;
+    }
+  }
+  if (expr.isLambdaKind()) {
+    collectInputColumns(
+        *expr.asUnchecked<core::LambdaTypedExpr>()->body(), columns);
+  }
+  for (const auto& input : expr.inputs()) {
+    collectInputColumns(*input, columns);
+  }
+}
+
+// Returns the conjuncts of the remaining filter of 'tableHandle' that read only
+// its primary keys that are not partition columns, or null if there are none.
+// Merges can apply them as they apply keyFilters(). Leaves out conjuncts that
+// read no column, such as rand() < 0.1.
+core::TypedExprPtr keyConjuncts(const PaimonTableHandle& tableHandle) {
+  if (tableHandle.remainingFilter() == nullptr) {
+    return nullptr;
+  }
+  const auto& keys = tableHandle.nonPartitionPrimaryKeys();
+  const auto isKey = [&keys](const std::string& name) {
+    return std::find(keys.begin(), keys.end(), name) != keys.end();
+  };
+  std::vector<core::TypedExprPtr> conjuncts;
+  expression::utils::flattenInput(
+      tableHandle.remainingFilter(), expression::kAnd, conjuncts);
+  std::vector<core::TypedExprPtr> result;
+  for (const auto& conjunct : conjuncts) {
+    folly::F14FastSet<std::string> columns;
+    collectInputColumns(*conjunct, columns);
+    if (!columns.empty() &&
+        std::all_of(columns.begin(), columns.end(), isKey)) {
+      result.emplace_back(conjunct);
+    }
+  }
+  if (result.empty()) {
+    return nullptr;
+  }
+  if (result.size() == 1) {
+    return std::move(result.front());
+  }
+  return std::make_shared<core::CallTypedExpr>(
+      BOOLEAN(), std::move(result), expression::kAnd);
+}
+
+// Returns a filter that makes a merge read with 'scanSpec' skip the row groups
+// or stripes whose statistics rule out 'conjuncts'. Returns null if 'conjuncts'
+// is null or statistics cannot test it. The filter only saves reads, since the
+// scan applies every filter to the merged rows.
+//
+// Statistics can only test a comparison of a column with constants. An AND
+// needs one input that they can test, and an OR needs all of its inputs to be
+// such. For example, with keys id and sub, returns a filter for:
+//   id = 1 OR sub = 1
+//   id = 1 OR (sub = 1 AND id % 2 = 0): the AND has sub = 1.
+// Returns null for:
+//   id % 2 = 0: the minimum and maximum of id do not tell its parity.
+//   id = sub: compares two columns.
+//   id = 1 OR sub % 2 = 0: any row group may have a row with an even sub.
+std::shared_ptr<common::MetadataFilter> makeMetadataFilter(
+    const core::TypedExprPtr& conjuncts,
+    core::ExpressionEvaluator* evaluator,
+    common::ScanSpec& scanSpec) {
+  if (conjuncts == nullptr) {
+    return nullptr;
+  }
+  auto filter =
+      std::make_shared<common::MetadataFilter>(scanSpec, *conjuncts, evaluator);
+  return filter->empty() ? nullptr : filter;
+}
+
+// Returns true if the merge read of 'dataFile' can apply filters. A filtered
+// read must return the positions of its rows in the file, which the batch
+// Nimble reader does not.
+bool canFilterRows(
+    const PaimonDataFile& dataFile,
+    const dwio::common::ReaderOptions& readerOptions) {
+  return dataFile.fileFormat != dwio::common::FileFormat::NIMBLE ||
+      readerOptions.selectiveNimbleReaderEnabled();
+}
+
 } // namespace
 
 PaimonFileReader::PaimonFileReader(
@@ -252,6 +491,7 @@ PaimonFileReader::PaimonFileReader(
     const connector::FileTableHandlePtr& tableHandle,
     RowTypePtr fileColumns,
     std::vector<PaimonFieldId> fieldIds,
+    std::optional<TimestampPrecision> timestampPrecision,
     const std::unordered_map<std::string, connector::FileColumnHandlePtr>*
         partitionKeys,
     const ConnectorQueryCtx* connectorQueryCtx,
@@ -277,7 +517,8 @@ PaimonFileReader::PaimonFileReader(
           executor,
           scanSpec),
       fileColumns_(std::move(fileColumns)),
-      fieldIds_(std::move(fieldIds)) {}
+      fieldIds_(std::move(fieldIds)),
+      timestampPrecision_(timestampPrecision) {}
 
 PaimonFileReader::~PaimonFileReader() {
   baseRowReader_.reset();
@@ -401,6 +642,16 @@ void PaimonFileReader::configureBaseReaderOptions() {
   setFieldIdOptions(*fileColumns_, fieldIds_, baseReaderOpts_);
 }
 
+void PaimonFileReader::configureBaseRowReaderOptions(
+    std::shared_ptr<common::MetadataFilter> metadataFilter,
+    RowTypePtr rowType) {
+  connector::FileSplitReader::configureBaseRowReaderOptions(
+      std::move(metadataFilter), std::move(rowType));
+  if (timestampPrecision_.has_value()) {
+    baseRowReaderOpts_.setTimestampPrecision(*timestampPrecision_);
+  }
+}
+
 // static
 VectorPtr PaimonFileReader::rowKindStrings(
     const BaseVector& valueKinds,
@@ -451,12 +702,14 @@ PaimonSplitReader::PaimonSplitReader(
     const std::shared_ptr<IoStats>& ioStats,
     FileHandleFactory* fileHandleFactory,
     folly::Executor* executor,
-    const std::shared_ptr<common::ScanSpec>& scanSpec)
+    const std::shared_ptr<common::ScanSpec>& scanSpec,
+    std::optional<TimestampPrecision> timestampPrecision)
     : PaimonFileReader(
           /*fileSplit=*/nullptr,
           tableHandle,
           fileColumns(*tableHandle, *scanSpec),
           fileFieldIds(*tableHandle, *fileColumns(*tableHandle, *scanSpec)),
+          timestampPrecision,
           partitionKeys,
           connectorQueryCtx,
           fileConfig,
@@ -535,8 +788,15 @@ const uint64_t* PaimonSplitReader::deletedRows(uint64_t numRows) {
     // The selection covers the whole file and marks the rows to return, while
     // 'deleted' covers the batch and marks the rows to skip. The selection
     // already leaves out the rows the deletion vector deletes, so the file has
-    // no deletion vector reader.
+    // no deletion vector reader. The merge checked the row count of the file
+    // against its metadata if its reader counts rows. Otherwise a file with
+    // more rows fails here before the copy reads past the selection.
     VELOX_CHECK_NULL(deletionVectorReader_);
+    VELOX_USER_CHECK_LE(
+        rowNumber + numRows,
+        paimonSplit_->dataFiles()[currentFileIndex_].rowCount,
+        "Paimon data file row count must match its metadata: {}",
+        fileSplit_->filePath);
     bits::copyBits(selection, rowNumber, deleted, 0, numRows);
     bits::negate(deleted, static_cast<int32_t>(numRows));
     return deleted;
@@ -554,6 +814,15 @@ bool PaimonSplitReader::ensureFileSplitReader() {
   VELOX_CHECK_NULL(baseRowReader_);
 
   while (currentFileIndex_ < fileSplits_.size()) {
+    if (skipsCurrentFile()) {
+      const auto& dataFile = paimonSplit_->dataFiles()[currentFileIndex_];
+      VLOG(2) << "Skipping " << dataFile.path
+              << " since the scan returns no row of it";
+      ++runtimeStats_->skippedSplits;
+      runtimeStats_->skippedSplitBytes += dataFile.size;
+      ++currentFileIndex_;
+      continue;
+    }
     // Point to the current file.
     fileSplit_ = fileSplits_[currentFileIndex_];
     // The data source configured the reader options for the first file, and
@@ -642,6 +911,7 @@ PaimonSplitReader::openMergeStreams(
     const RowTypePtr& valueColumns,
     uint64_t batchSize) {
   VELOX_CHECK_GT(batchSize, 0);
+  VELOX_CHECK_NOT_NULL(runtimeStats_);
   const auto& dataFiles = paimonSplit_->dataFiles();
   // Field IDs let files of different formats share one merge layout.
   const auto layout = std::make_shared<const PaimonMergeLayout>(
@@ -649,48 +919,67 @@ PaimonSplitReader::openMergeStreams(
   const auto mergeTableHandle =
       std::make_shared<MergeTableHandle>(tableHandle, layout->type);
   const auto fieldIds = mergeColumnFieldIds(tableHandle, *layout);
-  // Merge reads have no filters, so they skip no file.
-  dwio::common::RuntimeStats mergeRuntimeStats;
+  const auto filters = keyFilters(tableHandle, *scanSpec_);
+  const common::SubfieldFilters noFilters;
+  const auto conjuncts = keyConjuncts(tableHandle);
 
   std::vector<std::unique_ptr<PaimonMergeStream>> streams;
   streams.reserve(dataFiles.size());
   for (size_t fileIndex = 0; fileIndex < dataFiles.size(); ++fileIndex) {
     const auto& dataFile = dataFiles[fileIndex];
+    const bool canFilter = canFilterRows(dataFile, baseReaderOpts_);
     // Each reader adapts its ScanSpec to its file, so the files read at once
-    // cannot share one.
-    //
-    // TODO: Pass the filters on primary key columns as 'subfieldFilters', as
-    // the MergeTableHandle TODO describes. 'outputSubfields' stays empty, since
-    // the merge compares whole keys and sequence fields.
+    // cannot share one. 'outputSubfields' stays empty, since the merge
+    // compares whole keys and sequence fields.
     const auto scanSpec = connector::FileDataSource::makeScanSpec(
         layout->type,
         /*outputSubfields=*/{},
-        /*subfieldFilters=*/{},
+        canFilter ? filters : noFilters,
         layout->type,
         /*partitionKeys=*/{},
         /*infoColumns=*/{},
         /*specialColumns=*/{},
-        /*disableStatsBasedFilterReorder=*/false,
+        fileConfig_->readStatsBasedFilterReorderDisabled(
+            connectorQueryCtx_->sessionProperties()),
         pool_);
-    auto reader = std::make_unique<PaimonFileReader>(
-        makeFileConnectorSplit(*paimonSplit_, dataFile),
-        mergeTableHandle,
-        /*fileColumns=*/layout->type,
-        fieldIds,
-        partitionKeys_,
-        connectorQueryCtx_,
-        fileConfig_,
-        /*readerOutputType=*/layout->type,
-        dataIoStats_,
-        metadataIoStats_,
-        ioStats_,
-        fileHandleFactory_,
-        ioExecutor_,
-        scanSpec);
+    const auto metadataFilter = canFilter
+        ? makeMetadataFilter(
+              conjuncts, connectorQueryCtx_->expressionEvaluator(), *scanSpec)
+        : nullptr;
+    const bool filtered = scanSpec->hasFilter() || metadataFilter != nullptr;
+    std::unique_ptr<PaimonFileReader> reader =
+        std::make_unique<MergeFileReader>(
+            dataFile,
+            makeFileConnectorSplit(*paimonSplit_, dataFile),
+            mergeTableHandle,
+            fieldIds,
+            timestampPrecision_,
+            partitionKeys_,
+            connectorQueryCtx_,
+            fileConfig_,
+            dataIoStats_,
+            metadataIoStats_,
+            ioStats_,
+            fileHandleFactory_,
+            ioExecutor_,
+            scanSpec,
+            layout,
+            filtered);
     reader->initialize(
         /*randomSkip=*/nullptr, /*remainingFilterColumns=*/{});
     reader->prepareFileColumns(tableHandle, dataFile);
-    reader->prepareSplit(/*metadataFilter=*/nullptr, mergeRuntimeStats);
+    reader->prepareSplit(metadataFilter, *runtimeStats_);
+    VLOG(2) << fmt::format(
+        "Paimon merge read of {} file {}, filtered {}, empty or skipped {}",
+        dataFile.fileFormat,
+        dataFile.path,
+        filtered,
+        reader->emptySplit());
+    // A file without rows to read has no part in the merge. Closing it here
+    // keeps the merge small when the filters skip most files.
+    if (reader->emptySplit()) {
+      continue;
+    }
     auto deletionVectorReader = dataFile.deletionFile.has_value()
         ? std::make_unique<PaimonDeletionVectorReader>(
               *dataFile.deletionFile,
@@ -705,9 +994,16 @@ PaimonSplitReader::openMergeStreams(
             std::move(reader),
             std::move(deletionVectorReader),
             layout,
+            filtered,
             batchSize,
+            *runtimeStats_,
             pool_));
   }
+  VLOG(1) << fmt::format(
+      "Paimon {} merge reads {} of {} files",
+      tableHandle.mergeOptions().mergeEngine,
+      streams.size(),
+      dataFiles.size());
   return streams;
 }
 
@@ -756,6 +1052,8 @@ PaimonSplitReader::makeFileConnectorSplit(
           dataFile.fileFormat,
           dataFile.path);
   }
+  // Read to the end of the file, so that a size in the metadata below that of
+  // the file cannot drop stripes or row groups.
   return std::make_shared<connector::FileConnectorSplit>(
       paimonSplit.connectorId,
       dataFile.path,

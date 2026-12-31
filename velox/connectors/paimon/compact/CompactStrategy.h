@@ -21,6 +21,7 @@
 #include <optional>
 #include <vector>
 
+#include "velox/connectors/paimon/PaimonInsertTableHandle.h"
 #include "velox/connectors/paimon/compact/Levels.h"
 
 namespace facebook::velox::connector::paimon::compact {
@@ -104,24 +105,30 @@ class CompactStrategy {
  public:
   virtual ~CompactStrategy() = default;
 
+  /// Returns the strategy of the compactions of a primary-key table with the
+  /// write settings 'primaryKeyOptions', as Paimon Java's
+  /// MergeTreeCompactManagerFactory creates it for tables that need no lookups.
+  static std::unique_ptr<CompactStrategy> create(
+      const PaimonInsertTableHandle::WriteOptions::PrimaryKeyOptions&
+          primaryKeyOptions);
+
   /// Returns the files of 'runs' to compact, or nullopt if they need no
   /// compaction. 'numLevels' is the number of levels of the bucket and 'runs'
   /// are its sorted runs, as Levels returns them.
   virtual std::optional<CompactUnit> pick(
       int32_t numLevels,
       const std::vector<LevelSortedRun>& runs) = 0;
-};
 
-/// Returns a compaction of all 'runs' into the highest of 'numLevels' levels,
-/// as Paimon Java's CompactStrategy.pickFullCompaction.
-/// Set 'forceRewriteAllFiles' for maintenance that must physically rewrite
-/// existing files, for example to apply new compression settings. A bucket
-/// with a single run already at the highest level would otherwise be skipped.
-/// Returns nullopt if no run needs a compaction.
-std::optional<CompactUnit> pickFullCompaction(
-    int32_t numLevels,
-    const std::vector<LevelSortedRun>& runs,
-    bool forceRewriteAllFiles);
+  /// Returns a compaction of all 'runs' into the highest of 'numLevels' levels,
+  /// whatever the strategy, or nullopt if no run needs a compaction.
+  /// Set 'forceRewriteAllFiles' for maintenance that must physically rewrite
+  /// existing files, for example to apply new compression settings. A bucket
+  /// with a single run already at the highest level would otherwise be skipped.
+  static std::optional<CompactUnit> pickFullCompaction(
+      int32_t numLevels,
+      const std::vector<LevelSortedRun>& runs,
+      bool forceRewriteAllFiles);
+};
 
 /// Universal compaction, as Paimon Java's UniversalCompaction. Picks the first
 /// of:

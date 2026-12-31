@@ -35,6 +35,9 @@ namespace {
 
 using Options = std::unordered_map<std::string, std::string>;
 
+// Name of the Paimon types of the columns in the serialized form.
+constexpr const char* kTypesKey{"types"};
+
 // Returns the value of the option 'key', or nullptr if it is not set.
 const std::string* findOption(const Options& options, const std::string& key) {
   const auto it = options.find(key);
@@ -260,7 +263,7 @@ std::vector<ColumnStatsMode> statsModes(
 // key 'keys', as Paimon Java's StatsCollectorFactories picks them for the
 // columns of the files: _KEY_<key>... unless 'thinMode', _SEQUENCE_NUMBER,
 // _VALUE_KIND and the columns of the table. See
-// WriteOptions::PrimaryKey::keyStatsModes.
+// WriteOptions::PrimaryKeyOptions::keyStatsModes.
 std::pair<std::vector<ColumnStatsMode>, std::vector<ColumnStatsMode>>
 statsModesWithPrimaryKey(
     const RowType& rowType,
@@ -307,14 +310,14 @@ void setStatsModes(
     const RowType& rowType,
     const Options& options,
     PaimonInsertTableHandle::WriteOptions& writeOptions) {
-  if (!writeOptions.primaryKey.has_value()) {
+  if (!writeOptions.primaryKeyOptions.has_value()) {
     writeOptions.statsModes = statsModes(rowType, options);
     return;
   }
-  auto& primaryKey = writeOptions.primaryKey.value();
+  auto& primaryKeyOptions = writeOptions.primaryKeyOptions.value();
   auto [keyStatsModes, valueStatsModes] = statsModesWithPrimaryKey(
-      rowType, primaryKey.keys, primaryKey.thinMode, options);
-  primaryKey.keyStatsModes = std::move(keyStatsModes);
+      rowType, primaryKeyOptions.keys, primaryKeyOptions.thinMode, options);
+  primaryKeyOptions.keyStatsModes = std::move(keyStatsModes);
   writeOptions.statsModes = std::move(valueStatsModes);
 }
 
@@ -332,10 +335,91 @@ const std::vector<std::string_view>& systemColumns() {
   return kColumns;
 }
 
+// Returns whether a table writer only adds new files, and leaves compactions
+// to a dedicated job: PaimonTableOptions::kWriteOnly, or if it is not set, its
+// older name kWriteCompactionSkip.
+bool isWriteOnly(const Options& options) {
+  return booleanOption(
+      options,
+      options.contains(PaimonTableOptions::kWriteOnly)
+          ? PaimonTableOptions::kWriteOnly
+          : PaimonTableOptions::kWriteCompactionSkip,
+      false);
+}
+
+// Parses the compaction settings of a primary-key table from the table options
+// 'options'. Leaves checks of the settings to the writes that compact, as
+// Paimon Java does.
+PaimonInsertTableHandle::WriteOptions::PrimaryKeyOptions::Compaction
+parseCompaction(const Options& options) {
+  const auto intOption = [&](const std::string& key, int32_t defaultValue) {
+    const auto* value = findOption(options, key);
+    return value == nullptr ? defaultValue
+                            : PaimonTableOptions::parseInteger(key, *value);
+  };
+  const auto memorySizeOption =
+      [&](const std::string& key) -> std::optional<int64_t> {
+    const auto* value = findOption(options, key);
+    if (value == nullptr) {
+      return std::nullopt;
+    }
+    return PaimonTableOptions::parseMemorySize(key, *value);
+  };
+  PaimonInsertTableHandle::WriteOptions::PrimaryKeyOptions::Compaction
+      compaction;
+  compaction.writeOnly = isWriteOnly(options);
+  compaction.numSortedRunCompactionTrigger =
+      intOption(PaimonTableOptions::kNumSortedRunCompactionTrigger, 5);
+  // Paimon Java's MathUtils.incrementSafely() does not overflow.
+  const auto trigger = compaction.numSortedRunCompactionTrigger;
+  compaction.numLevels = intOption(
+      PaimonTableOptions::kNumLevels,
+      trigger == std::numeric_limits<int32_t>::max() ? trigger : trigger + 1);
+  compaction.maxSizeAmplificationPercent = intOption(
+      PaimonTableOptions::kCompactionMaxSizeAmplificationPercent, 200);
+  compaction.sizeRatio = intOption(PaimonTableOptions::kCompactionSizeRatio, 1);
+  compaction.forceUpLevel0 = booleanOption(
+      options, PaimonTableOptions::kCompactionForceUpLevel0, false);
+  compaction.offPeakStartHour =
+      intOption(PaimonTableOptions::kCompactionOffPeakStartHour, -1);
+  compaction.offPeakEndHour =
+      intOption(PaimonTableOptions::kCompactionOffPeakEndHour, -1);
+  compaction.offPeakRatio =
+      intOption(PaimonTableOptions::kCompactionOffPeakRatio, 0);
+  if (const auto* interval = findOption(
+          options, PaimonTableOptions::kCompactionOptimizationInterval)) {
+    compaction.optimizationIntervalMs = PaimonTableOptions::parseDuration(
+        PaimonTableOptions::kCompactionOptimizationInterval, *interval);
+  }
+  compaction.totalSizeThreshold =
+      memorySizeOption(PaimonTableOptions::kCompactionTotalSizeThreshold);
+  compaction.incrementalSizeThreshold =
+      memorySizeOption(PaimonTableOptions::kCompactionIncrementalSizeThreshold);
+  compaction.forceRewriteAllFiles = booleanOption(
+      options, PaimonTableOptions::kCompactionForceRewriteAllFiles, false);
+  compaction.keepDeletes =
+      booleanOption(options, PaimonTableOptions::kChainTableEnabled, false);
+  return compaction;
+}
+
+// Parses the compaction settings of an append-only table with fixed buckets
+// from the table options 'options'.
+PaimonInsertTableHandle::WriteOptions::AppendCompaction parseAppendCompaction(
+    const Options& options) {
+  PaimonInsertTableHandle::WriteOptions::AppendCompaction compaction;
+  compaction.writeOnly = isWriteOnly(options);
+  if (const auto* value =
+          findOption(options, PaimonTableOptions::kCompactionMinFileNum)) {
+    compaction.minFileNum = PaimonTableOptions::parseInteger(
+        PaimonTableOptions::kCompactionMinFileNum, *value);
+  }
+  return compaction;
+}
+
 // Parses the write settings of a primary-key table of the columns 'rowType'
 // with the primary key 'primaryKeys' and the partition columns
 // 'partitionKeys' from the table options 'options'.
-PaimonInsertTableHandle::WriteOptions::PrimaryKey parsePrimaryKey(
+PaimonInsertTableHandle::WriteOptions::PrimaryKeyOptions parsePrimaryKeyOptions(
     const RowTypePtr& rowType,
     const std::vector<std::string>& partitionKeys,
     const std::vector<std::string>& primaryKeys,
@@ -352,7 +436,7 @@ PaimonInsertTableHandle::WriteOptions::PrimaryKey parsePrimaryKey(
         "Paimon column name must not be a system column name: {}",
         name);
   }
-  PaimonInsertTableHandle::WriteOptions::PrimaryKey primaryKey;
+  PaimonInsertTableHandle::WriteOptions::PrimaryKeyOptions primaryKeyOptions;
   std::unordered_set<std::string> seen;
   for (const auto& key : primaryKeys) {
     VELOX_USER_CHECK(
@@ -370,14 +454,14 @@ PaimonInsertTableHandle::WriteOptions::PrimaryKey parsePrimaryKey(
     // which need not even include all of them.
     if (std::find(partitionKeys.begin(), partitionKeys.end(), key) ==
         partitionKeys.end()) {
-      primaryKey.keys.push_back(key);
+      primaryKeyOptions.keys.push_back(key);
     }
   }
   VELOX_USER_CHECK(
-      !primaryKey.keys.empty(),
+      !primaryKeyOptions.keys.empty(),
       "Paimon primary keys must not all be partition columns: [{}]",
       fmt::join(primaryKeys, ", "));
-  primaryKey.mergeOptions =
+  primaryKeyOptions.mergeOptions =
       PaimonTableHandle::MergeOptions::parse(rowType, primaryKeys, options);
   if (const auto* producerOpts =
           findOption(options, PaimonTableOptions::kChangelogProducer)) {
@@ -400,44 +484,38 @@ PaimonInsertTableHandle::WriteOptions::PrimaryKey parsePrimaryKey(
         TypeKind::VARCHAR,
         "Paimon table option 'rowkind.field' must name a VARCHAR column: {}",
         *fieldOpts);
-    primaryKey.rowKindField = *fieldOpts;
+    primaryKeyOptions.rowKindField = *fieldOpts;
   }
-  primaryKey.ignoreUpdateBefore =
+  primaryKeyOptions.ignoreUpdateBefore =
       booleanOption(options, PaimonTableOptions::kIgnoreUpdateBefore, false);
-  primaryKey.thinMode =
+  primaryKeyOptions.thinMode =
       booleanOption(options, PaimonTableOptions::kDataFileThinMode, false);
   if (const auto* sizeOpts =
           findOption(options, PaimonTableOptions::kWriteBufferSize)) {
-    primaryKey.writeBufferSize = PaimonTableOptions::parseMemorySize(
+    primaryKeyOptions.writeBufferSize = PaimonTableOptions::parseMemorySize(
         PaimonTableOptions::kWriteBufferSize, *sizeOpts);
   }
-  return primaryKey;
-}
-
-// Returns whether writes leave compaction to a dedicated job, as the table
-// option 'write-only', or its fallback name 'write.compaction-skip', asks.
-bool isWriteOnly(const Options& options) {
-  return booleanOption(
-      options,
-      options.contains(PaimonTableOptions::kWriteOnly)
-          ? PaimonTableOptions::kWriteOnly
-          : PaimonTableOptions::kWriteCompactionSkip,
-      false);
+  primaryKeyOptions.compaction = parseCompaction(options);
+  return primaryKeyOptions;
 }
 
 // Returns the table option that makes a primary-key table with the settings
-// 'primaryKey' and the table options 'options' need compaction after writes,
-// or nullopt if none does. Paimon Java and paimon-cpp batch scans skip the
-// level-0 files of deletion-vector and first-row tables. The lookup and
-// full-compaction changelog producers write changelog files only when they
-// compact. 'force-lookup' asks writes to compact level 0 before each commit.
+// 'primaryKeyOptions' and the table options 'options' need lookup or full
+// compactions after writes, or nullopt if none does. Paimon Java and paimon-cpp
+// batch scans skip the level-0 files of deletion-vector and first-row tables,
+// which lookup compactions empty. The lookup and full-compaction changelog
+// producers write changelog files only in those compactions. 'force-lookup'
+// asks writes to compact level 0 with lookups before each commit.
 std::optional<std::string> optionRequiringCompaction(
-    const PaimonInsertTableHandle::WriteOptions::PrimaryKey& primaryKey,
+    const PaimonInsertTableHandle::WriteOptions::PrimaryKeyOptions&
+        primaryKeyOptions,
     const Options& options) {
-  if (booleanOption(options, "deletion-vectors.enabled", false)) {
+  if (booleanOption(
+          options, PaimonTableOptions::kDeletionVectorsEnabled, false)) {
     return "'deletion-vectors.enabled' = true";
   }
-  if (primaryKey.mergeOptions.mergeEngine == PaimonMergeEngine::kFirstRow) {
+  if (primaryKeyOptions.mergeOptions.mergeEngine ==
+      PaimonMergeEngine::kFirstRow) {
     return "'merge-engine' = first-row";
   }
   if (const auto* producer = findOption(options, "changelog-producer")) {
@@ -456,16 +534,15 @@ std::optional<std::string> optionRequiringCompaction(
 using FileIndex = PaimonInsertTableHandle::WriteOptions::FileIndex;
 
 // Fails unless a file index of 'kind', which the option names 'type', takes
-// values of 'valueType', of Paimon precision 'timestampPrecision' for a
-// TIMESTAMP, as Paimon Java's FastHash of a bloom filter, BitmapTypeVisitor of
-// a bitmap index, value mapper of a bsi index and KeyFactory of a range-bitmap
-// index do. 'column' names the index.
+// values of 'paimonType', as Paimon Java's FastHash of a bloom filter,
+// BitmapTypeVisitor of a bitmap index, value mapper of a bsi index and
+// KeyFactory of a range-bitmap index do. 'column' names the index.
 void checkFileIndexType(
     FileIndex::Kind kind,
     const std::string& type,
-    const Type& valueType,
-    int32_t timestampPrecision,
+    const PaimonType& paimonType,
     const std::string& column) {
+  const auto& valueType = *paimonType.veloxType;
   bool supported{false};
   if (valueType.isDecimal()) {
     supported =
@@ -516,7 +593,7 @@ void checkFileIndexType(
         column);
   } else if (valueType.kind() == TypeKind::TIMESTAMP) {
     VELOX_USER_CHECK_LE(
-        timestampPrecision,
+        paimonType.precision,
         6,
         "Paimon range-bitmap index of TIMESTAMP values must have a precision "
         "of at most 6: {}",
@@ -526,11 +603,11 @@ void checkFileIndexType(
 
 // Returns the file indexes of the columns 'rowType' that the table options
 // 'options' ask for, as Paimon Java's FileIndexOptions and DataFileIndexWriter
-// read them. See WriteOptions::fileIndexes. 'timestampPrecisions' has the
-// Paimon precision of each TIMESTAMP column.
+// read them. See WriteOptions::fileIndexes. 'types' has the Paimon types of the
+// columns.
 std::vector<FileIndex> fileIndexes(
     const RowType& rowType,
-    const std::unordered_map<std::string, int32_t>& timestampPrecisions,
+    const std::vector<PaimonType>& types,
     const Options& options) {
   constexpr std::string_view kPrefix{"file-index."};
   constexpr std::string_view kColumnsSuffix{".columns"};
@@ -603,24 +680,24 @@ std::vector<FileIndex> fileIndexes(
         channel.has_value(),
         "Paimon file index must be of a column of the table: {}",
         columnName);
-    const auto* valueType = rowType.childAt(*channel).get();
+    const auto* paimonType = &types[*channel];
     // Options of the index, after those of the map column of a map key.
     IndexOptions optionKeys;
     if (column.mapKey.has_value()) {
       VELOX_USER_CHECK_EQ(
-          valueType->kind(),
+          paimonType->veloxType->kind(),
           TypeKind::MAP,
           "Paimon file index of a map key must be of a map column: {}",
           columnName);
       // Paimon Java's MapFileIndexMaintainer takes only CHAR, VARCHAR and
       // STRING keys, which are all VARCHAR in Velox.
       VELOX_USER_CHECK_EQ(
-          valueType->childAt(0)->kind(),
+          paimonType->veloxType->childAt(0)->kind(),
           TypeKind::VARCHAR,
           "Paimon file index of a map key must be of a map with VARCHAR keys: {}",
           columnName);
-      valueType = valueType->childAt(1).get();
-      if (valueType->kind() == TypeKind::TIMESTAMP) {
+      paimonType = &paimonType->children[1];
+      if (paimonType->veloxType->kind() == TypeKind::TIMESTAMP) {
         VELOX_NYI(
             "Paimon writes do not support file indexes of TIMESTAMP map "
             "values yet: {}",
@@ -636,13 +713,7 @@ std::vector<FileIndex> fileIndexes(
         .column = column.column,
         .mapKey = column.mapKey,
     };
-    // Indexes of TIMESTAMP map values fail above, so only columns have a
-    // precision.
-    const int32_t timestampPrecision = valueType->kind() == TypeKind::TIMESTAMP
-        ? timestampPrecisions.at(column.column)
-        : 0;
-    checkFileIndexType(
-        index.kind, type, *valueType, timestampPrecision, columnName);
+    checkFileIndexType(index.kind, type, *paimonType, columnName);
 
     // Returns the table option of the index option 'option', or nullptr.
     const auto findKey = [&](const std::string& option) -> const std::string* {
@@ -697,10 +768,9 @@ std::vector<FileIndex> fileIndexes(
               "Paimon range-bitmap index chunk size must not be negative as "
               "a Java int: {}",
               columnName);
-        } else if (
-            valueType->kind() == TypeKind::BOOLEAN ||
-            valueType->kind() == TypeKind::TINYINT ||
-            valueType->kind() == TypeKind::SMALLINT) {
+        } else if (const auto kind = paimonType->veloxType->kind();
+                   kind == TypeKind::BOOLEAN || kind == TypeKind::TINYINT ||
+                   kind == TypeKind::SMALLINT) {
           index.rangeBitmapChunkSize = 0;
         }
         break;
@@ -717,6 +787,23 @@ std::vector<FileIndex> fileIndexes(
   return result;
 }
 
+// Parses 'types', the Paimon types of the columns of 'rowType'.
+std::vector<PaimonType> parseTypes(
+    const std::vector<std::string>& types,
+    const RowTypePtr& rowType) {
+  VELOX_USER_CHECK_NOT_NULL(rowType, "Paimon write must have a row type");
+  VELOX_USER_CHECK_EQ(
+      types.size(),
+      rowType->size(),
+      "Paimon write must have a Paimon type for each column");
+  std::vector<PaimonType> paimonTypes;
+  paimonTypes.reserve(types.size());
+  for (column_index_t i = 0; i < rowType->size(); ++i) {
+    paimonTypes.emplace_back(PaimonType::parse(types[i], rowType->childAt(i)));
+  }
+  return paimonTypes;
+}
+
 void checkPartitionKeys(
     const RowType& rowType,
     const std::vector<std::string>& partitionKeys) {
@@ -727,38 +814,6 @@ void checkPartitionKeys(
     const bool inserted = keys.insert(key).second;
     VELOX_USER_CHECK(inserted, "Duplicate Paimon partition column: {}", key);
   }
-}
-
-void checkTimestampPrecisions(
-    const RowType& rowType,
-    const std::unordered_map<std::string, int32_t>& timestampPrecisions) {
-  size_t numTimestamps{0};
-  for (column_index_t i = 0; i < rowType.size(); ++i) {
-    if (rowType.childAt(i)->kind() != TypeKind::TIMESTAMP) {
-      continue;
-    }
-    ++numTimestamps;
-    const auto& name = rowType.nameOf(i);
-    const auto it = timestampPrecisions.find(name);
-    VELOX_USER_CHECK(
-        it != timestampPrecisions.end(),
-        "Paimon TIMESTAMP column must have a precision: {}",
-        name);
-    VELOX_USER_CHECK_GE(
-        it->second,
-        0,
-        "Precision of a Paimon TIMESTAMP column must be from 0 to 9: {}",
-        name);
-    VELOX_USER_CHECK_LE(
-        it->second,
-        9,
-        "Precision of a Paimon TIMESTAMP column must be from 0 to 9: {}",
-        name);
-  }
-  VELOX_USER_CHECK_EQ(
-      timestampPrecisions.size(),
-      numTimestamps,
-      "Paimon timestamp precisions must be of TIMESTAMP columns");
 }
 
 // Returns whether writes to the fixed buckets of a table restore them. See
@@ -799,19 +854,17 @@ int64_t targetFileSize(bool primaryKeyTable, const Options& options) {
 
 PaimonInsertTableHandle::WriteOptions parseWriteOptions(
     const RowTypePtr& rowType,
-    const std::unordered_map<std::string, int32_t>& timestampPrecisions,
+    const std::vector<PaimonType>& types,
     const std::vector<std::string>& partitionKeys,
     const std::vector<std::string>& primaryKeys,
     const Options& options,
     bool overwrite) {
-  VELOX_USER_CHECK_NOT_NULL(rowType, "Paimon write must have a row type");
-  checkTimestampPrecisions(*rowType, timestampPrecisions);
   checkPartitionKeys(*rowType, partitionKeys);
   PaimonInsertTableHandle::WriteOptions writeOptions;
   const bool primaryKeyTable = !primaryKeys.empty();
   if (primaryKeyTable) {
-    writeOptions.primaryKey =
-        parsePrimaryKey(rowType, partitionKeys, primaryKeys, options);
+    writeOptions.primaryKeyOptions =
+        parsePrimaryKeyOptions(rowType, partitionKeys, primaryKeys, options);
   } else if (
       findOption(options, PaimonTableOptions::kRowKindField) != nullptr) {
     VELOX_NYI(
@@ -865,14 +918,21 @@ PaimonInsertTableHandle::WriteOptions parseWriteOptions(
     }
     writeOptions.restoreBuckets =
         restoreBuckets(primaryKeyTable, overwrite, options);
+    // Paimon Java takes data-evolution tables only with the 'bucket' option
+    // -1, whose files writes do not compact.
+    if (!primaryKeyTable &&
+        !booleanOption(
+            options, PaimonTableOptions::kDataEvolutionEnabled, false)) {
+      writeOptions.appendCompaction = parseAppendCompaction(options);
+    }
   }
-  // Writes do not compact.
+  // Writes compact only by merging files.
   if (primaryKeyTable && !isWriteOnly(options)) {
-    if (const auto errorMsg =
-            optionRequiringCompaction(*writeOptions.primaryKey, options)) {
+    if (const auto errorMsg = optionRequiringCompaction(
+            *writeOptions.primaryKeyOptions, options)) {
       VELOX_USER_FAIL(
-          "Paimon writes do not compact, so table option 'write-only' must be "
-          "true for a primary-key table with: {}",
+          "Paimon writes do not support lookup and full compactions, so table "
+          "option 'write-only' must be true for a primary-key table with: {}",
           *errorMsg);
     }
   }
@@ -912,6 +972,16 @@ PaimonInsertTableHandle::WriteOptions parseWriteOptions(
     }
   }
   writeOptions.targetFileSize = targetFileSize(primaryKeyTable, options);
+  if (const auto* batchSize =
+          findOption(options, PaimonTableOptions::kWriteBatchSize)) {
+    writeOptions.writeBatchSize = PaimonTableOptions::parseInteger(
+        PaimonTableOptions::kWriteBatchSize, *batchSize);
+    VELOX_USER_CHECK_GT(
+        writeOptions.writeBatchSize,
+        0,
+        "Paimon table option must be greater than 0: {}",
+        PaimonTableOptions::kWriteBatchSize);
+  }
   writeOptions.partitionDefaultName = stringOption(
       options, "partition.default-name", writeOptions.partitionDefaultName);
   writeOptions.partitionLegacyName =
@@ -919,8 +989,7 @@ PaimonInsertTableHandle::WriteOptions parseWriteOptions(
   writeOptions.statsDenseStore =
       booleanOption(options, "metadata.stats-dense-store", true);
   setStatsModes(*rowType, options, writeOptions);
-  writeOptions.fileIndexes =
-      fileIndexes(*rowType, timestampPrecisions, options);
+  writeOptions.fileIndexes = fileIndexes(*rowType, types, options);
   if (const auto* threshold =
           findOption(options, "file-index.in-manifest-threshold")) {
     writeOptions.fileIndexInManifestThreshold =
@@ -993,27 +1062,29 @@ PaimonInsertTableHandle::PaimonInsertTableHandle(
     int64_t schemaId,
     RowTypePtr rowType,
     std::vector<PaimonFieldId> fieldIds,
-    std::unordered_map<std::string, int32_t> timestampPrecisions,
+    const std::vector<std::string>& types,
     std::unordered_map<std::string, int32_t> charLengths,
     std::vector<std::string> partitionKeys,
     std::vector<std::string> primaryKeys,
     std::unordered_map<std::string, std::string> options,
     bool overwrite,
-    std::shared_ptr<const PaimonWriteRestore> restore)
+    std::shared_ptr<const PaimonWriteRestore> restore,
+    std::unordered_map<int64_t, PaimonTableHandle::Schema> schemas)
     : tablePath_(std::move(tablePath)),
       schemaId_(schemaId),
       rowType_(std::move(rowType)),
       fieldIds_(std::move(fieldIds)),
-      timestampPrecisions_(std::move(timestampPrecisions)),
+      types_(parseTypes(types, rowType_)),
       charLengths_(std::move(charLengths)),
       partitionKeys_(std::move(partitionKeys)),
       primaryKeys_(std::move(primaryKeys)),
       options_(std::move(options)),
       overwrite_(overwrite),
       restore_(std::move(restore)),
+      schemas_(std::move(schemas)),
       writeOptions_(parseWriteOptions(
           rowType_,
-          timestampPrecisions_,
+          types_,
           partitionKeys_,
           primaryKeys_,
           options_,
@@ -1027,6 +1098,7 @@ PaimonInsertTableHandle::PaimonInsertTableHandle(
     addFieldIds(fieldId, ids);
   }
   checkCharLengths(*rowType_, charLengths_);
+  PaimonTableHandle::Schema::check(schemas_, schemaId_, *rowType_, fieldIds_);
   if (writeOptions_.restoreBuckets) {
     VELOX_USER_CHECK_NOT_NULL(
         restore_,
@@ -1034,14 +1106,28 @@ PaimonInsertTableHandle::PaimonInsertTableHandle(
   }
 }
 
-int32_t PaimonInsertTableHandle::timestampPrecision(
-    const std::string& name) const {
-  const auto it = timestampPrecisions_.find(name);
+PaimonKeyComparator PaimonInsertTableHandle::keyComparator() const {
   VELOX_CHECK(
-      it != timestampPrecisions_.end(),
-      "Paimon column is not a TIMESTAMP column: {}",
-      name);
-  return it->second;
+      writeOptions_.primaryKeyOptions.has_value(),
+      "Paimon table must have primary keys");
+  const auto& keys = writeOptions_.primaryKeyOptions->keys;
+  std::vector<TypePtr> types;
+  types.reserve(keys.size());
+  std::vector<int32_t> timestampPrecisions;
+  timestampPrecisions.reserve(keys.size());
+  for (const auto& key : keys) {
+    const auto& type = columnType(key);
+    types.emplace_back(type.veloxType);
+    timestampPrecisions.emplace_back(type.precision);
+  }
+  return PaimonKeyComparator(
+      ROW(std::vector<std::string>(keys), std::move(types)),
+      std::move(timestampPrecisions));
+}
+
+const PaimonType& PaimonInsertTableHandle::columnType(
+    const std::string& name) const {
+  return types_[rowType_->getChildIdx(name)];
 }
 
 int32_t PaimonInsertTableHandle::charLength(const std::string& name) const {
@@ -1075,11 +1161,11 @@ folly::dynamic PaimonInsertTableHandle::serialize() const {
     fieldIds.push_back(fieldId.serialize());
   }
   obj["fieldIds"] = std::move(fieldIds);
-  folly::dynamic timestampPrecisions = folly::dynamic::object;
-  for (const auto& [name, precision] : timestampPrecisions_) {
-    timestampPrecisions[name] = precision;
+  folly::dynamic types = folly::dynamic::array;
+  for (const auto& type : types_) {
+    types.push_back(type.toString());
   }
-  obj["timestampPrecisions"] = std::move(timestampPrecisions);
+  obj[kTypesKey] = std::move(types);
   folly::dynamic charLengths = folly::dynamic::object;
   for (const auto& [name, length] : charLengths_) {
     charLengths[name] = length;
@@ -1096,6 +1182,9 @@ folly::dynamic PaimonInsertTableHandle::serialize() const {
   if (restore_ != nullptr) {
     obj["restore"] = restore_->serialize();
   }
+  if (!schemas_.empty()) {
+    obj["schemas"] = PaimonTableHandle::Schema::serialize(schemas_);
+  }
   return obj;
 }
 
@@ -1106,11 +1195,6 @@ std::shared_ptr<const PaimonInsertTableHandle> PaimonInsertTableHandle::create(
   std::vector<PaimonFieldId> fieldIds;
   for (const auto& fieldId : obj.at("fieldIds")) {
     fieldIds.push_back(PaimonFieldId::create(fieldId));
-  }
-  std::unordered_map<std::string, int32_t> timestampPrecisions;
-  for (const auto& [name, precision] : obj.at("timestampPrecisions").items()) {
-    timestampPrecisions.emplace(
-        name.asString(), static_cast<int32_t>(precision.asInt()));
   }
   std::unordered_map<std::string, int32_t> charLengths;
   for (const auto& [name, length] : obj.at("charLengths").items()) {
@@ -1125,12 +1209,16 @@ std::shared_ptr<const PaimonInsertTableHandle> PaimonInsertTableHandle::create(
     restore =
         ISerializable::deserialize<PaimonWriteRestore>(*restoreObj, context);
   }
+  std::unordered_map<int64_t, PaimonTableHandle::Schema> schemas;
+  if (const auto* schemasObj = obj.get_ptr("schemas")) {
+    schemas = PaimonTableHandle::Schema::deserialize(*schemasObj, context);
+  }
   return std::make_shared<PaimonInsertTableHandle>(
       obj.at("tablePath").asString(),
       obj.at("schemaId").asInt(),
       ISerializable::deserialize<RowType>(obj.at("rowType"), context),
       std::move(fieldIds),
-      std::move(timestampPrecisions),
+      ISerializable::deserialize<std::vector<std::string>>(obj.at(kTypesKey)),
       std::move(charLengths),
       ISerializable::deserialize<std::vector<std::string>>(
           obj.at("partitionKeys")),
@@ -1138,7 +1226,8 @@ std::shared_ptr<const PaimonInsertTableHandle> PaimonInsertTableHandle::create(
           obj.at("primaryKeys")),
       std::move(options),
       obj.at("overwrite").asBool(),
-      std::move(restore));
+      std::move(restore),
+      std::move(schemas));
 }
 
 // static

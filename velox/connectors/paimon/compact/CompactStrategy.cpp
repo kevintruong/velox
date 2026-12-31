@@ -16,8 +16,11 @@
 #include "velox/connectors/paimon/compact/CompactStrategy.h"
 
 #include <algorithm>
+#include <chrono>
+#include <ctime>
 
 #include "velox/common/base/Exceptions.h"
+#include "velox/common/time/Timer.h"
 
 namespace facebook::velox::connector::paimon::compact {
 namespace {
@@ -28,12 +31,43 @@ CompactUnit makeUnit(
     int32_t outputLevel,
     const std::vector<LevelSortedRun>& runs,
     size_t numRuns) {
+  size_t numFiles{0};
+  for (size_t i = 0; i < numRuns; ++i) {
+    numFiles += runs[i].run.files().size();
+  }
   CompactUnit unit{.outputLevel = outputLevel};
+  unit.files.reserve(numFiles);
   for (size_t i = 0; i < numRuns; ++i) {
     const auto& files = runs[i].run.files();
     unit.files.insert(unit.files.end(), files.begin(), files.end());
   }
   return unit;
+}
+
+// Returns the highest of 'numLevels' levels, which compactions of all of 'runs'
+// output to. Checks that it is above level 0 and that no run is above it.
+int32_t checkedMaxLevel(
+    int32_t numLevels,
+    const std::vector<LevelSortedRun>& runs) {
+  VELOX_CHECK_GT(numLevels, 1, "Paimon tables must have at least 2 levels");
+  const auto maxLevel = numLevels - 1;
+  if (!runs.empty()) {
+    // The runs are in the order of their levels.
+    VELOX_CHECK_LE(
+        runs.back().level,
+        maxLevel,
+        "Paimon sorted run is above the highest level");
+  }
+  return maxLevel;
+}
+
+// Returns the hour of the day in the local time zone, as Paimon Java's
+// OffPeakHours takes it.
+int32_t localHour() {
+  const auto nowS = std::time(nullptr);
+  std::tm local{};
+  localtime_r(&nowS, &local);
+  return local.tm_hour;
 }
 
 } // namespace
@@ -79,7 +113,7 @@ std::optional<CompactUnit> EarlyFullCompaction::tryFullCompact(
   if (runs.size() < 2) {
     return std::nullopt;
   }
-  const auto maxLevel = numLevels - 1;
+  const auto maxLevel = checkedMaxLevel(numLevels, runs);
   if (fullCompactionIntervalMs_.has_value() &&
       (!lastFullCompactionMs_.has_value() ||
        nowMs_() - *lastFullCompactionMs_ > *fullCompactionIntervalMs_)) {
@@ -118,14 +152,49 @@ void EarlyFullCompaction::updateLastFullCompaction() {
   lastFullCompactionMs_ = nowMs_();
 }
 
-std::optional<CompactUnit> pickFullCompaction(
+// static
+std::unique_ptr<CompactStrategy> CompactStrategy::create(
+    const PaimonInsertTableHandle::WriteOptions::PrimaryKeyOptions&
+        primaryKeyOptions) {
+  const auto& options = primaryKeyOptions.compaction;
+  std::optional<EarlyFullCompaction> earlyFullCompaction;
+  if (options.optimizationIntervalMs.has_value() ||
+      options.totalSizeThreshold.has_value() ||
+      options.incrementalSizeThreshold.has_value()) {
+    earlyFullCompaction.emplace(
+        options.optimizationIntervalMs,
+        options.totalSizeThreshold,
+        options.incrementalSizeThreshold,
+        []() {
+          return static_cast<int64_t>(
+              SteadyTime::now<std::chrono::milliseconds>());
+        });
+  }
+  auto universal = std::make_unique<UniversalCompaction>(
+      options.maxSizeAmplificationPercent,
+      options.sizeRatio,
+      options.numSortedRunCompactionTrigger,
+      std::move(earlyFullCompaction),
+      OffPeakHours::create(
+          options.offPeakStartHour,
+          options.offPeakEndHour,
+          options.offPeakRatio),
+      localHour);
+  if (!options.forceUpLevel0) {
+    return universal;
+  }
+  return std::make_unique<ForceUpLevel0Compaction>(
+      std::move(universal), /*maxCompactInterval=*/std::nullopt);
+}
+
+std::optional<CompactUnit> CompactStrategy::pickFullCompaction(
     int32_t numLevels,
     const std::vector<LevelSortedRun>& runs,
     bool forceRewriteAllFiles) {
   if (runs.empty()) {
     return std::nullopt;
   }
-  const auto maxLevel = numLevels - 1;
+  const auto maxLevel = checkedMaxLevel(numLevels, runs);
   if (runs.size() == 1 && runs[0].level == maxLevel) {
     if (!forceRewriteAllFiles) {
       return std::nullopt;
@@ -160,7 +229,7 @@ UniversalCompaction::UniversalCompaction(
 std::optional<CompactUnit> UniversalCompaction::pick(
     int32_t numLevels,
     const std::vector<LevelSortedRun>& runs) {
-  const auto maxLevel = numLevels - 1;
+  const auto maxLevel = checkedMaxLevel(numLevels, runs);
   if (earlyFullCompaction_.has_value()) {
     if (auto unit = earlyFullCompaction_->tryFullCompact(numLevels, runs)) {
       return unit;
@@ -194,7 +263,10 @@ std::optional<CompactUnit> UniversalCompaction::forcePickLevel0(
     return std::nullopt;
   }
   return pickForSizeRatio(
-      numLevels - 1, runs, numCandidates, /*forcePick=*/true);
+      checkedMaxLevel(numLevels, runs),
+      runs,
+      numCandidates,
+      /*forcePick=*/true);
 }
 
 std::optional<CompactUnit> UniversalCompaction::pickForSizeAmplification(

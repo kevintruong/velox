@@ -818,9 +818,9 @@ class ReadWithVisitorTest : public ::testing::Test,
         std::make_unique<dwio::common::SeekableArrayInputStream>(
             streamData.data(), streamData.size()),
         nullptr,
-        false,
         factory.get(),
-        pool());
+        pool(),
+        ChunkedDecoder::Options{});
     uint32_t selectedExceptions = 0;
     uint32_t skippedExceptions = 0;
     for (vector_size_t offset = 0; offset < numRows;) {
@@ -1095,9 +1095,9 @@ class ReadWithVisitorTest : public ::testing::Test,
             std::make_unique<dwio::common::SeekableArrayInputStream>(
                 streamData.data(), streamData.size()),
             nullptr,
-            false,
             &ctx->encodingFactory,
-            pool());
+            pool(),
+            ChunkedDecoder::Options{});
         decoder.readWithVisitor(visitor);
       } else {
         auto params = makeReadWithVisitorParams(visitor, selectedRows, pool());
@@ -2186,13 +2186,9 @@ class ReadWithVisitorTest : public ::testing::Test,
         std::make_unique<dwio::common::SeekableArrayInputStream>(
             streamData.data(), streamData.size()),
         nullptr,
-        false,
         &ctx->encodingFactory,
         pool(),
-        /*decodingStats=*/nullptr,
-        /*dictionaryAlphabetLoader=*/nullptr,
-        /*dictionaryAwareReads=*/false,
-        scanFastPath);
+        ChunkedDecoder::Options{.scanFastPath = scanFastPath});
     constexpr vector_size_t kBatchSize{53};
     for (vector_size_t offset = 0; offset < totalRows; offset += kBatchSize) {
       SCOPED_TRACE(fmt::format("offset={}", offset));

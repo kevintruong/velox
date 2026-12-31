@@ -25,9 +25,13 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <numeric>
 #include <sstream>
+#include <thread>
+#include <unordered_set>
 
 #include <fmt/format.h>
+#include <fmt/ranges.h>
 #include <folly/String.h>
 #include <folly/Synchronized.h>
 #include <folly/init/Init.h>
@@ -48,6 +52,8 @@
 #include "velox/connectors/paimon/PaimonConnectorSplit.h"
 #include "velox/connectors/paimon/PaimonRowKind.h"
 #include "velox/connectors/paimon/PaimonTableHandle.h"
+#include "velox/connectors/paimon/PaimonTableOptions.h"
+#include "velox/connectors/paimon/PaimonType.h"
 #include "velox/dwio/common/BufferedInput.h"
 #include "velox/dwio/common/tests/utils/DataFiles.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
@@ -57,6 +63,7 @@
 #ifdef VELOX_ENABLE_NIMBLE
 #include "velox/dwio/nimble/selective/ReaderBase.h"
 #include "velox/dwio/nimble/selective/SelectiveNimbleReader.h"
+#include "velox/dwio/nimble/writer/Writer.h"
 #include "velox/dwio/nimble/writer/WriterFactory.h"
 #endif
 
@@ -217,6 +224,11 @@ class RecordingWriteRestore : public PaimonWriteRestore {
     return *requests_.rlock();
   }
 
+  // Returns the data files of the buckets that restore() returns.
+  const std::vector<PaimonCommitMessage::DataFile>& dataFiles() const {
+    return bucket_.dataFiles;
+  }
+
   std::string toString() const override {
     return "RecordingWriteRestore";
   }
@@ -362,18 +374,30 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
     if (fieldIds.empty()) {
       fieldIds = makeFieldIds(*rowType);
     }
+    std::vector<std::string> types;
+    types.reserve(rowType->size());
+    for (column_index_t i = 0; i < rowType->size(); ++i) {
+      const auto precision = timestampPrecisions.find(rowType->nameOf(i));
+      types.emplace_back(
+          PaimonType::fromVelox(
+              rowType->childAt(i),
+              precision == timestampPrecisions.end() ? kMaxTimestampPrecision
+                                                     : precision->second)
+              .toString());
+    }
     return std::make_shared<PaimonInsertTableHandle>(
         tablePath(),
         /*schemaId=*/3,
         rowType,
         std::move(fieldIds),
-        std::move(timestampPrecisions),
+        types,
         args.charLengths,
         args.partitionKeys,
         args.primaryKeys,
         args.options,
         args.overwrite,
-        args.restore);
+        args.restore,
+        /*schemas=*/std::unordered_map<int64_t, PaimonTableHandle::Schema>{});
   }
 
   // Returns 'numRows' rows of the table of the fixtures with ids from
@@ -836,6 +860,76 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
     });
   }
 
+  // Returns rows of primaryKeyTableType() of name 'a' with the ids 'ids', the
+  // values 'values' of 'v' and the short row kind strings 'kinds' of 'kind'.
+  RowVectorPtr makeKeyRows(
+      const std::vector<int64_t>& ids,
+      const std::vector<int32_t>& values,
+      const std::vector<std::string>& kinds) {
+    const auto numRows = static_cast<vector_size_t>(ids.size());
+    return makeRowVector(
+        primaryKeyTableType()->names(),
+        {
+            makeFlatVector<int64_t>(ids),
+            makeConstant<std::string>("a", numRows),
+            makeNullConstant(TypeKind::BIGINT, numRows),
+            makeFlatVector<int32_t>(values),
+            makeNullConstant(TypeKind::DOUBLE, numRows),
+            makeNullConstant(TypeKind::VARCHAR, numRows),
+            makeFlatVector<std::string>(kinds),
+        });
+  }
+
+  // Returns the columns of the append-only tables of the compaction tests.
+  static RowTypePtr appendTableType() {
+    return ROW({{"id", BIGINT()}, {"v", INTEGER()}, {"name", VARCHAR()}});
+  }
+
+  // Returns rows of appendTableType() with the ids 'ids', whose values are 10
+  // times their ids and whose names have their ids.
+  RowVectorPtr makeAppendRows(const std::vector<int64_t>& ids) {
+    std::vector<int32_t> values;
+    std::vector<std::string> names;
+    values.reserve(ids.size());
+    names.reserve(ids.size());
+    for (const auto id : ids) {
+      values.emplace_back(static_cast<int32_t>(id * 10));
+      names.emplace_back(fmt::format("name {}", id));
+    }
+    return makeRowVector(
+        appendTableType()->names(),
+        {makeFlatVector<int64_t>(ids),
+         makeFlatVector<int32_t>(values),
+         makeFlatVector<std::string>(names)});
+  }
+
+  // Writes the rows of ids 0 to 5 to 3 data files of bucket 0 of an
+  // append-only table of appendTableType() with the table options 'options',
+  // in pairs, and without compactions. Returns the files.
+  std::vector<PaimonCommitMessage::DataFile> writeAppendFiles(
+      std::unordered_map<std::string, std::string> options) {
+    options.insert({
+        {"bucket", "1"},
+        {"bucket-key", "id"},
+        {"target-file-size", "1 b"},
+        {"write-only", "true"},
+    });
+    const auto written = write(
+        makeHandle({
+            .rowType = appendTableType(),
+            .options = options,
+            .restore = std::make_shared<RecordingWriteRestore>(
+                PaimonWriteRestore::Bucket{}),
+        }),
+        {makeAppendRows({0, 1}),
+         makeAppendRows({2, 3}),
+         makeAppendRows({4, 5})});
+    VELOX_CHECK_EQ(written.messages.size(), 1);
+    const auto& files = written.messages[0].dataIncrement.newFiles;
+    VELOX_CHECK_EQ(files.size(), 3);
+    return files;
+  }
+
   // Returns column 'column' of 'rows' of a fixture, JSON arrays of numbers,
   // strings and nulls, as a vector of 'type'.
   template <typename T>
@@ -893,7 +987,8 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
 
   // Reads the rows of the data file 'path' of 'format' as the columns
   // 'rowType', which the reader matches with the columns of the file by their
-  // field IDs 'fieldIds'.
+  // field IDs 'fieldIds'. Reads timestamps with all their digits rather than
+  // the default milliseconds.
   RowVectorPtr readDataFile(
       const std::string& path,
       dwio::common::FileFormat format,
@@ -908,6 +1003,8 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
             .build();
     return exec::test::AssertQueryBuilder(
                scanPlan(/*schemaId=*/3, rowType, fieldIds))
+        .connectorSessionProperty(
+            kPaimonConnectorId, PaimonConfig::kReadTimestampUnitSession, "9")
         .split(split)
         .copyResults(pool());
   }
@@ -926,11 +1023,16 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
       sink->appendData(batch);
     }
     EXPECT_TRUE(sink->finish());
+    // A query calls finish() again after the sink yields between its writers.
+    EXPECT_TRUE(sink->finish());
     return decode(handle, sink->close());
   }
 
-  // Decodes the commit messages 'fragments', and finds the data files and their
-  // extra files in the table directory, which must have no other files.
+  // Decodes the commit messages 'fragments', and finds the files that they
+  // list in the table directory: the data files, the files that compactions
+  // removed and added, and their extra files. The directory must have no other
+  // files but the restored data files of a RecordingWriteRestore, which stay
+  // unless a compaction removed them.
   Written decode(
       const std::shared_ptr<const PaimonInsertTableHandle>& handle,
       const std::vector<std::string>& fragments) const {
@@ -941,11 +1043,20 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
           PaimonCommitMessage::deserialize(
               std::string_view(fragment).substr(4)));
     }
-    size_t numFiles{0};
+    // A compaction removes new files, and adds files that it moves to another
+    // level under the same name.
+    std::unordered_set<std::string> fileNames;
+    const auto addFiles =
+        [&](const std::vector<PaimonCommitMessage::DataFile>& files) {
+          for (const auto& file : files) {
+            fileNames.insert(file.fileName);
+            fileNames.insert(file.extraFiles.begin(), file.extraFiles.end());
+          }
+        };
     for (const auto& message : written.messages) {
-      for (const auto& file : message.dataIncrement.newFiles) {
-        numFiles += 1 + file.extraFiles.size();
-      }
+      addFiles(message.dataIncrement.newFiles);
+      addFiles(message.compactIncrement.filesToRemove);
+      addFiles(message.compactIncrement.filesToAdd);
     }
     if (std::filesystem::exists(tablePath())) {
       for (const auto& entry :
@@ -956,7 +1067,15 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
         }
       }
     }
-    EXPECT_EQ(written.paths.size(), numFiles);
+    if (const auto* restore = dynamic_cast<const RecordingWriteRestore*>(
+            handle->restore().get())) {
+      for (const auto& file : restore->dataFiles()) {
+        if (written.paths.contains(file.fileName)) {
+          fileNames.insert(file.fileName);
+        }
+      }
+    }
+    EXPECT_EQ(written.paths.size(), fileNames.size());
     return written;
   }
 
@@ -1128,7 +1247,7 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
     EXPECT_EQ(file.schemaId, 3);
     EXPECT_EQ(file.level, 0);
     EXPECT_THAT(file.extraFiles, testing::IsEmpty());
-    // The creation time is the local date-time when the sink closed.
+    // The creation time is the local date-time when the file closed.
     EXPECT_GE(file.creationTimeMs, creationTimeMs);
     EXPECT_LE(file.creationTimeMs, localTimeNowMs());
     EXPECT_EQ(file.deleteRowCount, 0);
@@ -1891,9 +2010,10 @@ TEST_F(PaimonDataSinkTest, sequenceNumbers) {
   // Files of a restored bucket number their rows after the largest existing
   // sequence number, 41. Writes to unaware buckets and overwrites restore
   // nothing, and each file of a data-evolution table numbers its rows from 0.
+  // The restore returns no existing files, which writes that compact need.
   const std::vector<TestParam> testSettings = {
       {"fixed",
-       {{"bucket", "1"}, {"bucket-key", "id"}},
+       {{"bucket", "1"}, {"bucket-key", "id"}, {"write-only", "true"}},
        false,
        true,
        {{42, 44}, {45, 47}}},
@@ -1955,6 +2075,225 @@ TEST_F(PaimonDataSinkTest, sequenceNumbers) {
   }
 }
 
+// A write to a fixed bucket of an append-only table compacts the bucket when
+// it closes, as Paimon Java's BucketedAppendCompactManager does before a
+// commit: the first 'compaction.min.file-num' files by sequence number,
+// existing and new. The rows of the new files take the sequence numbers from
+// those of the first rewritten file on. The new files roll over after batches
+// of up to 'write.batch-size' rows, each of which comes from one of the
+// rewritten files, which have 2 rows each. An overwrite leaves out the existing
+// files.
+TEST_F(PaimonDataSinkTest, appendCompaction) {
+  struct TestParam {
+    std::unordered_map<std::string, std::string> options;
+    bool overwrite{false};
+    // Number of files that the compaction rewrites: the first of the 3
+    // existing files, and then the new file.
+    size_t numCompacted{0};
+    // Number of files that the compaction writes.
+    size_t numCompactedFiles{0};
+
+    std::string debugString() const {
+      return fmt::format(
+          "options {}, overwrite {}", fmt::join(options, ", "), overwrite);
+    }
+  };
+  const std::vector<TestParam> testSettings = {
+      {{{"compaction.min.file-num", "2"}}, false, 2, 1},
+      {{{"compaction.min.file-num", "4"}}, false, 4, 1},
+      {{}, false, 0, 0},
+      {{{"compaction.min.file-num", "2"}, {"write-only", "true"}}, false, 0, 0},
+      {{{"compaction.min.file-num", "2"}, {"bucket-append-ordered", "false"}},
+       true,
+       0,
+       0},
+      {{{PaimonTableOptions::kCompactionMinFileNum, "3"},
+        {PaimonTableOptions::kTargetFileSize, "1 b"}},
+       false,
+       3,
+       3},
+      {{{PaimonTableOptions::kCompactionMinFileNum, "3"},
+        {PaimonTableOptions::kTargetFileSize, "1 b"},
+        {PaimonTableOptions::kWriteBatchSize, "1"}},
+       false,
+       3,
+       6},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    tableDirectory_ = common::testutil::TempDirectoryPath::create();
+    auto existingFiles = writeAppendFiles({});
+    // Compactions skip files that their metadata makes larger than
+    // 'target-file-size', which is a byte in some of the cases.
+    for (auto& file : existingFiles) {
+      file.fileSize = 0;
+    }
+    auto options = testData.options;
+    options.insert({
+        {"bucket", "1"},
+        {"bucket-key", "id"},
+        {"target-file-size", "1 mb"},
+    });
+    const auto written = write(
+        makeHandle({
+            .rowType = appendTableType(),
+            .options = options,
+            .overwrite = testData.overwrite,
+            .restore = std::make_shared<RecordingWriteRestore>(
+                PaimonWriteRestore::Bucket{
+                    .totalBuckets = 1,
+                    .maxSequenceNumber = 5,
+                    .dataFiles = existingFiles,
+                }),
+        }),
+        {makeAppendRows({6, 7})});
+    ASSERT_EQ(written.messages.size(), 1);
+    const auto& message = written.messages[0];
+    ASSERT_EQ(message.dataIncrement.newFiles.size(), 1);
+    const auto& newFile = message.dataIncrement.newFiles[0];
+    EXPECT_EQ(newFile.minSequenceNumber, 6);
+    EXPECT_EQ(newFile.maxSequenceNumber, 7);
+    const auto& increment = message.compactIncrement;
+    if (testData.numCompacted == 0) {
+      EXPECT_EQ(increment, PaimonCommitMessage::CompactIncrement{});
+      continue;
+    }
+    auto files = existingFiles;
+    files.emplace_back(newFile);
+    EXPECT_THAT(
+        increment.filesToRemove,
+        testing::ElementsAreArray(
+            files.begin(), files.begin() + testData.numCompacted));
+    EXPECT_THAT(increment.newIndexFiles, testing::IsEmpty());
+    // The ids of the rows are their sequence numbers.
+    ASSERT_EQ(increment.filesToAdd.size(), testData.numCompactedFiles);
+    int64_t sequenceNumber{0};
+    for (const auto& compacted : increment.filesToAdd) {
+      SCOPED_TRACE(compacted.fileName);
+      EXPECT_EQ(compacted.minSequenceNumber, sequenceNumber);
+      EXPECT_EQ(
+          compacted.maxSequenceNumber, sequenceNumber + compacted.rowCount - 1);
+      EXPECT_EQ(compacted.fileSource, PaimonDataFile::Source::kCompact);
+      EXPECT_EQ(compacted.level, 0);
+      EXPECT_EQ(compacted.deleteRowCount, 0);
+      EXPECT_EQ(compacted.schemaId, 3);
+      EXPECT_EQ(
+          compacted.fileSize,
+          std::filesystem::file_size(written.paths.at(compacted.fileName)));
+      std::vector<int64_t> ids(static_cast<size_t>(compacted.rowCount));
+      std::iota(ids.begin(), ids.end(), sequenceNumber);
+      velox::test::assertEqualVectors(
+          makeAppendRows(ids),
+          readDataFile(
+              written.paths.at(compacted.fileName),
+              dwio::common::FileFormat::PARQUET,
+              appendTableType(),
+              makeFieldIds(*appendTableType())));
+      sequenceNumber += compacted.rowCount;
+    }
+    EXPECT_EQ(sequenceNumber, static_cast<int64_t>(2 * testData.numCompacted));
+  }
+}
+
+// Compactions of append-only tables rewrite timestamps with all their digits,
+// whatever precision the session reads them with. The second write compacts
+// the file of the first write and its own file into one file.
+TEST_F(PaimonDataSinkTest, appendCompactionTimestamps) {
+  const auto rowType =
+      ROW({{"id", BIGINT()}, {"ts6", TIMESTAMP()}, {"ts9", TIMESTAMP()}});
+  const auto makeTableHandle =
+      [&](std::unordered_map<std::string, std::string> options,
+          PaimonWriteRestore::Bucket bucket) {
+        options.insert({{"bucket", "1"}, {"bucket-key", "id"}});
+        return makeHandle({
+            .rowType = rowType,
+            .timestampPrecisions = {{"ts6", 6}, {"ts9", 9}},
+            .options = std::move(options),
+            .restore =
+                std::make_shared<RecordingWriteRestore>(std::move(bucket)),
+        });
+      };
+  const auto existingFiles =
+      write(
+          makeTableHandle({{"write-only", "true"}}, {}),
+          {makeRowVector(
+              rowType->names(),
+              {makeFlatVector<int64_t>({0}),
+               makeFlatVector<Timestamp>({Timestamp(1, 123'456'000)}),
+               makeFlatVector<Timestamp>({Timestamp(1, 123'456'789)})})})
+          .messages.at(0)
+          .dataIncrement.newFiles;
+  const auto written = write(
+      makeTableHandle(
+          {{"compaction.min.file-num", "2"}},
+          {.totalBuckets = 1,
+           .maxSequenceNumber = 0,
+           .dataFiles = existingFiles}),
+      {makeRowVector(
+          rowType->names(),
+          {makeFlatVector<int64_t>({1}),
+           makeFlatVector<Timestamp>({Timestamp(-1, 999'999'000)}),
+           makeFlatVector<Timestamp>({Timestamp(-1, 999'999'999)})})});
+  ASSERT_EQ(written.messages.size(), 1);
+  const auto& compacted = written.messages[0].compactIncrement.filesToAdd;
+  ASSERT_EQ(compacted.size(), 1);
+  velox::test::assertEqualVectors(
+      makeRowVector(
+          rowType->names(),
+          {makeFlatVector<int64_t>({0, 1}),
+           makeFlatVector<Timestamp>(
+               {Timestamp(1, 123'456'000), Timestamp(-1, 999'999'000)}),
+           makeFlatVector<Timestamp>(
+               {Timestamp(1, 123'456'789), Timestamp(-1, 999'999'999)})}),
+      readDataFile(
+          written.paths.at(compacted[0].fileName),
+          dwio::common::FileFormat::PARQUET,
+          rowType,
+          makeFieldIds(*rowType)));
+}
+
+// Writes do not support the compactions of Paimon Java that read the files
+// without the rows that deletion vectors delete, or that sort the files of a
+// bucket by the clustering columns.
+TEST_F(PaimonDataSinkTest, appendCompactionErrors) {
+  const auto makeSink =
+      [&](std::unordered_map<std::string, std::string> options) {
+        options.insert({{"bucket", "1"}, {"bucket-key", "id"}});
+        const auto handle = makeHandle({
+            .rowType = appendTableType(),
+            .options = options,
+            .restore = std::make_shared<RecordingWriteRestore>(
+                PaimonWriteRestore::Bucket{}),
+        });
+        return connector_->createDataSink(
+            handle->rowType(),
+            handle,
+            connectorQueryCtx_.get(),
+            CommitStrategy::kNoCommit);
+      };
+  VELOX_ASSERT_THROW(
+      makeSink({{"deletion-vectors.enabled", "true"}}),
+      "Paimon write compactions do not support the table option: "
+      "deletion-vectors.enabled");
+  EXPECT_NE(
+      makeSink({{"deletion-vectors.enabled", "true"}, {"write-only", "true"}}),
+      nullptr);
+  VELOX_ASSERT_THROW(
+      makeSink(
+          {{"bucket-append-ordered", "false"},
+           {"clustering.incremental", "true"}}),
+      "Paimon write compactions do not support the table option: "
+      "clustering.incremental");
+  // Paimon Java clusters only unordered buckets.
+  EXPECT_NE(makeSink({{"clustering.incremental", "true"}}), nullptr);
+  EXPECT_NE(
+      makeSink(
+          {{"bucket-append-ordered", "false"},
+           {"clustering.incremental", "true"},
+           {"write-only", "true"}}),
+      nullptr);
+}
+
 TEST_F(PaimonDataSinkTest, bucketMismatch) {
   // The existing files of a bucket were written with 2 buckets, and the table
   // has 4. Paimon Java names the partition with the default
@@ -1991,6 +2330,110 @@ TEST_F(PaimonDataSinkTest, bucketMismatch) {
         "bucket num 4");
   }
 }
+
+// A writer opens a data file for its first row, as Paimon Java's writers do, so
+// writes of no rows add no files to the table.
+TEST_F(PaimonDataSinkTest, emptyInput) {
+  struct TestParam {
+    std::vector<std::string> primaryKeys;
+    std::unordered_map<std::string, std::string> options;
+
+    std::string debugString() const {
+      return fmt::format(
+          "primaryKeys [{}], options {}",
+          fmt::join(primaryKeys, ", "),
+          fmt::join(options, ", "));
+    }
+  };
+  const std::vector<TestParam> testSettings = {
+      {{}, {}},
+      {{},
+       {{PaimonTableOptions::kBucket, "1"},
+        {PaimonTableOptions::kBucketKey, "id"}}},
+      {{"id"}, {{PaimonTableOptions::kBucket, "1"}}},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    tableDirectory_ = common::testutil::TempDirectoryPath::create();
+    const auto written = write(
+        makeHandle({
+            .primaryKeys = testData.primaryKeys,
+            .options = testData.options,
+            .restore = std::make_shared<RecordingWriteRestore>(
+                PaimonWriteRestore::Bucket{}),
+        }),
+        {makeRows(0, 0, "a", 0)});
+    EXPECT_THAT(written.messages, testing::IsEmpty());
+    EXPECT_THAT(written.paths, testing::IsEmpty());
+  }
+}
+
+#ifdef VELOX_ENABLE_NIMBLE
+// The sink reports the statistics of the format writers of all its files, those
+// of new rows and those of compactions.
+TEST_F(PaimonDataSinkTest, writerRuntimeStats) {
+  constexpr const char* kFileFormat{"file.format"};
+  constexpr const char* kNimble{"nimble"};
+  struct TestParam {
+    std::vector<std::string> primaryKeys;
+    std::unordered_map<std::string, std::string> options;
+    size_t numNewFiles{0};
+    size_t numCompactedFiles{0};
+
+    std::string debugString() const {
+      return fmt::format("primaryKeys [{}]", fmt::join(primaryKeys, ", "));
+    }
+  };
+  // The rows of the append-only table go to one file, which the compaction
+  // rewrites. Each batch of the primary-key table goes to a file of its own.
+  const std::vector<TestParam> testSettings = {
+      {{},
+       {{PaimonTableOptions::kBucketKey, "id"},
+        {PaimonTableOptions::kCompactionMinFileNum, "1"}},
+       1,
+       1},
+      {{"id"},
+       {{PaimonTableOptions::kWriteBufferSize, "1 b"},
+        {PaimonTableOptions::kNumSortedRunCompactionTrigger, "2"},
+        {PaimonTableOptions::kCompactionMaxSizeAmplificationPercent, "0"}},
+       2,
+       1},
+  };
+  const auto rowType = ROW("id", BIGINT());
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    tableDirectory_ = common::testutil::TempDirectoryPath::create();
+    auto options = testData.options;
+    options.insert(
+        {{kFileFormat, kNimble}, {PaimonTableOptions::kBucket, "1"}});
+    const auto handle = makeHandle({
+        .rowType = rowType,
+        .primaryKeys = testData.primaryKeys,
+        .options = std::move(options),
+        .restore = std::make_shared<RecordingWriteRestore>(
+            PaimonWriteRestore::Bucket{}),
+    });
+    const auto sink = connector_->createDataSink(
+        rowType, handle, connectorQueryCtx_.get(), CommitStrategy::kNoCommit);
+    sink->appendData(makeRowVector({"id"}, {makeFlatVector<int64_t>({1, 2})}));
+    sink->appendData(makeRowVector({"id"}, {makeFlatVector<int64_t>({2, 3})}));
+    EXPECT_TRUE(sink->finish());
+    const auto written = decode(handle, sink->close());
+    ASSERT_EQ(written.messages.size(), 1);
+    const auto& message = written.messages[0];
+    EXPECT_EQ(message.dataIncrement.newFiles.size(), testData.numNewFiles);
+    EXPECT_EQ(
+        message.compactIncrement.filesToAdd.size(), testData.numCompactedFiles);
+    const auto numFiles = testData.numNewFiles + testData.numCompactedFiles;
+    const auto stats = sink->stats();
+    EXPECT_EQ(stats.numWrittenFiles, numFiles);
+    const std::string writtenBytes{
+        facebook::nimble::Writer::RuntimeStats::kWrittenBytes};
+    ASSERT_TRUE(stats.writerRuntimeStats.contains(writtenBytes));
+    EXPECT_EQ(stats.writerRuntimeStats.at(writtenBytes).count, numFiles);
+  }
+}
+#endif
 
 TEST_F(PaimonDataSinkTest, rotation) {
   // Files roll over at 'target-file-size' inside fixed buckets too, and not
@@ -2266,14 +2709,15 @@ TEST_F(PaimonDataSinkTest, primaryKeyFiles) {
 TEST_F(PaimonDataSinkTest, primaryKeySequenceNumbers) {
   // The rows of a restored bucket take the sequence numbers after the largest
   // existing one, 41, in the order of the rows over the batches. A merged row
-  // takes that of the last row of its key.
+  // takes that of the last row of its key. The restore returns none of the
+  // files of the bucket, which a write that compacts needs.
   const auto restore = std::make_shared<RecordingWriteRestore>(
       PaimonWriteRestore::Bucket{.totalBuckets = 1, .maxSequenceNumber = 41});
   const auto tableType = primaryKeyTableType();
   const auto handle = makeHandle({
       .rowType = tableType,
       .primaryKeys = {"name", "id"},
-      .options = {{"bucket", "1"}},
+      .options = {{"bucket", "1"}, {"write-only", "true"}},
       .restore = restore,
   });
   const auto makeBatch = [&](const std::vector<int64_t>& ids,
@@ -2319,16 +2763,20 @@ TEST_F(PaimonDataSinkTest, primaryKeySequenceNumbers) {
 TEST_F(PaimonDataSinkTest, primaryKeyWriteBuffer) {
   // Rows that take 'write-buffer-size' go to a data file before the next
   // batch, so a write buffer of a byte writes a data file per batch, and a
-  // key in two batches has a row in each file.
+  // key in two batches has a row in each file. The metadata of each file, as
+  // the commit message holds it, describes the rows of the file.
   const auto tableType = primaryKeyTableType();
+  const std::unordered_map<std::string, std::string> options{
+      {"bucket", "1"}, {"write-buffer-size", "1 b"}};
   const auto handle = makeHandle({
       .rowType = tableType,
       .primaryKeys = {"name", "id"},
-      .options = {{"bucket", "1"}, {"write-buffer-size", "1 b"}},
+      .options = options,
       .restore =
           std::make_shared<RecordingWriteRestore>(PaimonWriteRestore::Bucket{}),
   });
-  const auto makeBatch = [&](const std::vector<std::string>& names) {
+  const auto makeBatch = [&](const std::vector<std::string>& names,
+                             const std::vector<int32_t>& values) {
     const auto numRows = static_cast<vector_size_t>(names.size());
     return makeRowVector(
         tableType->names(),
@@ -2336,16 +2784,18 @@ TEST_F(PaimonDataSinkTest, primaryKeyWriteBuffer) {
             makeConstant<int64_t>(1, numRows),
             makeFlatVector<std::string>(names),
             makeNullConstant(TypeKind::BIGINT, numRows),
-            makeConstant<int32_t>(0, numRows),
+            makeFlatVector<int32_t>(values),
             makeNullConstant(TypeKind::DOUBLE, numRows),
             makeNullConstant(TypeKind::VARCHAR, numRows),
             makeConstant<std::string>("+I", numRows),
         });
   };
-  const auto written =
-      write(handle, {makeBatch({"b", "a"}), makeBatch({"c", "a"})});
+  const auto written = write(
+      handle,
+      {makeBatch({"b", "a"}, {10, 20}), makeBatch({"c", "a"}, {30, 40})});
   ASSERT_EQ(written.messages.size(), 1);
   const auto& files = written.messages[0].dataIncrement.newFiles;
+  ASSERT_EQ(files.size(), 2);
   std::vector<std::string> names;
   names.reserve(files.size());
   for (const auto& file : files) {
@@ -2361,24 +2811,98 @@ TEST_F(PaimonDataSinkTest, primaryKeyWriteBuffer) {
           std::pair<int64_t, int64_t>{2, 3}));
   const auto [fileType, fileFieldIds] =
       primaryKeyFileColumns(*tableType, /*thinMode=*/false);
+  const auto serializeKey = [](const std::string& name) {
+    auto key = PaimonBinaryWriter::row(2);
+    key.writeBinary(0, name);
+    key.writeLong(1, 1);
+    return PaimonBinaryRow::serialize(2, key.complete());
+  };
   const std::vector<std::vector<std::string>> expectedNames = {
       {"a", "b"}, {"a", "c"}};
   for (size_t i = 0; i < files.size(); ++i) {
+    const auto& file = files[i];
+    SCOPED_TRACE(file.fileName);
+    const auto& path = written.paths.at(file.fileName);
     const auto fileRows = readDataFile(
-        written.paths.at(files[i].fileName),
-        dwio::common::FileFormat::PARQUET,
-        fileType,
-        fileFieldIds);
+        path, dwio::common::FileFormat::PARQUET, fileType, fileFieldIds);
     velox::test::assertEqualVectors(
         makeFlatVector<std::string>(expectedNames[i]),
         fileRows->childAt("name"));
+
+    EXPECT_EQ(file.fileSize, std::filesystem::file_size(path));
+    EXPECT_EQ(file.rowCount, fileRows->size());
+    EXPECT_EQ(file.minKey, serializeKey(expectedNames[i].front()));
+    EXPECT_EQ(file.maxKey, serializeKey(expectedNames[i].back()));
+    const auto* fileSequenceNumbers =
+        fileRows->childAt("_SEQUENCE_NUMBER")->asFlatVector<int64_t>();
+    const auto [min, max] = std::minmax_element(
+        fileSequenceNumbers->rawValues(),
+        fileSequenceNumbers->rawValues() + fileRows->size());
+    EXPECT_EQ(file.minSequenceNumber, *min);
+    EXPECT_EQ(file.maxSequenceNumber, *max);
+    EXPECT_EQ(file.schemaId, handle->schemaId());
+    EXPECT_EQ(file.level, 0);
+    EXPECT_EQ(file.deleteRowCount, 0);
+    EXPECT_EQ(file.fileSource, PaimonDataFile::Source::kAppend);
+  }
+  // A read of the files by their metadata merges the 2 rows of key a.
+  assertPrimaryKeyReadBack(
+      written, options, {makeBatch({"a", "b", "c"}, {40, 10, 30})});
+}
+
+TEST_F(PaimonDataSinkTest, creationTimes) {
+  // A file takes its creation time when it closes, not when the sink closes,
+  // both for a primary-key and for an append-only table.
+  struct TestParam {
+    std::vector<std::string> primaryKeys;
+    // Closes a file after each batch.
+    std::unordered_map<std::string, std::string> options;
+
+    std::string debugString() const {
+      return fmt::format("primaryKeys [{}]", fmt::join(primaryKeys, ", "));
+    }
+  };
+  const std::vector<TestParam> testSettings = {
+      {{},
+       {{"bucket", "1"}, {"bucket-key", "id"}, {"target-file-size", "1 b"}}},
+      {{"id"}, {{"bucket", "1"}, {"write-buffer-size", "1 b"}}},
+  };
+  const auto rowType = ROW("id", BIGINT());
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    tableDirectory_ = common::testutil::TempDirectoryPath::create();
+    const auto handle = makeHandle({
+        .rowType = rowType,
+        .primaryKeys = testData.primaryKeys,
+        .options = testData.options,
+        .restore = std::make_shared<RecordingWriteRestore>(
+            PaimonWriteRestore::Bucket{}),
+    });
+    auto sink = connector_->createDataSink(
+        rowType, handle, connectorQueryCtx_.get(), CommitStrategy::kNoCommit);
+    const auto startTimeMs = localTimeNowMs();
+    sink->appendData(makeRowVector({"id"}, {makeFlatVector<int64_t>({1})}));
+    const auto firstFileTimeMs = localTimeNowMs();
+    // The second file closes at a later millisecond.
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    sink->appendData(makeRowVector({"id"}, {makeFlatVector<int64_t>({2})}));
+    EXPECT_TRUE(sink->finish());
+    const auto written = decode(handle, sink->close());
+    ASSERT_EQ(written.messages.size(), 1);
+    const auto& files = written.messages[0].dataIncrement.newFiles;
+    ASSERT_EQ(files.size(), 2);
+    EXPECT_GE(files[0].creationTimeMs, startTimeMs);
+    EXPECT_LE(files[0].creationTimeMs, firstFileTimeMs);
+    EXPECT_GT(files[1].creationTimeMs, firstFileTimeMs);
+    EXPECT_LE(files[1].creationTimeMs, localTimeNowMs());
   }
 }
 
 TEST_F(PaimonDataSinkTest, primaryKeyRollover) {
-  // The merged rows of a flush go to the data files in batches of 1,024 rows,
-  // and a file rolls over at 'target-file-size' after a batch. Each file then
-  // has a range of keys after those of the file before.
+  // The merged rows of a flush go to the data files in batches of
+  // 'write.batch-size' rows, 1,024 by default, and a file rolls over at
+  // 'target-file-size' after a batch. Each file then has a range of keys after
+  // those of the file before.
   for (const auto* targetFileSize : {"1 b", "128 mb"}) {
     SCOPED_TRACE(targetFileSize);
     tableDirectory_ = common::testutil::TempDirectoryPath::create();
@@ -2426,6 +2950,564 @@ TEST_F(PaimonDataSinkTest, primaryKeyRollover) {
     }
     assertPrimaryKeyReadBack(written, {{"bucket", "1"}}, {batch});
   }
+}
+
+// Returns the names of 'files' with their UUIDs replaced by '<uuid>'.
+std::vector<std::string> maskedFileNames(
+    const std::vector<PaimonCommitMessage::DataFile>& files) {
+  std::vector<std::string> names;
+  names.reserve(files.size());
+  for (const auto& file : files) {
+    names.emplace_back(maskUuid(file.fileName));
+  }
+  return names;
+}
+
+// A write buffer of a byte writes a level-0 file per batch, and with a size
+// amplification of 0%, each time the bucket has 2 sorted runs, universal
+// compaction compacts them all into the highest level, 2, which drops DELETE
+// rows. The second compaction rewrites the file of the first, which no commit
+// needs, so the writer deletes it. The files store the partition column, which
+// the compactions read.
+TEST_F(PaimonDataSinkTest, primaryKeyCompaction) {
+  const auto tableType = primaryKeyTableType();
+  const auto handle = makeHandle({
+      .rowType = tableType,
+      .partitionKeys = {"name"},
+      .primaryKeys = {"name", "id"},
+      .options =
+          {{"bucket", "1"},
+           {"rowkind.field", "kind"},
+           {"write-buffer-size", "1 b"},
+           {"num-sorted-run.compaction-trigger", "2"},
+           {"compaction.max-size-amplification-percent", "0"}},
+      .restore =
+          std::make_shared<RecordingWriteRestore>(PaimonWriteRestore::Bucket{}),
+  });
+  const auto written = write(
+      handle,
+      {makeKeyRows({1, 2, 3}, {10, 20, 30}, {"+I", "+I", "+I"}),
+       makeKeyRows({2, 4}, {21, 40}, {"+I", "+I"}),
+       makeKeyRows({1, 5}, {0, 50}, {"-D", "+I"})});
+  ASSERT_EQ(written.messages.size(), 1);
+  const auto& message = written.messages[0];
+  const auto& newFiles = message.dataIncrement.newFiles;
+  // The first compaction writes file 2, after the file of the second batch.
+  EXPECT_THAT(
+      maskedFileNames(newFiles),
+      testing::ElementsAre(
+          "data-<uuid>-0.parquet",
+          "data-<uuid>-1.parquet",
+          "data-<uuid>-3.parquet"));
+  for (const auto& file : newFiles) {
+    EXPECT_EQ(file.level, 0);
+    EXPECT_EQ(file.fileSource, PaimonDataFile::Source::kAppend);
+    // The append snapshot needs the file, though a compaction rewrote it.
+    EXPECT_TRUE(written.paths.contains(file.fileName));
+  }
+  EXPECT_THAT(
+      message.compactIncrement.filesToRemove,
+      testing::UnorderedElementsAreArray(newFiles));
+  ASSERT_EQ(message.compactIncrement.filesToAdd.size(), 1);
+  const auto& compacted = message.compactIncrement.filesToAdd[0];
+  EXPECT_EQ(maskUuid(compacted.fileName), "data-<uuid>-4.parquet");
+  EXPECT_EQ(compacted.level, 2);
+  EXPECT_EQ(compacted.fileSource, PaimonDataFile::Source::kCompact);
+  EXPECT_EQ(compacted.rowCount, 4);
+  EXPECT_EQ(compacted.deleteRowCount, 0);
+  EXPECT_EQ(compacted.minSequenceNumber, 2);
+  EXPECT_EQ(compacted.maxSequenceNumber, 6);
+  EXPECT_THAT(
+      written.paths.at(compacted.fileName),
+      testing::EndsWith(
+          fmt::format("/name=a/bucket-0/{}", compacted.fileName)));
+  EXPECT_FALSE(written.paths.contains(
+      fmt::format("data-{}-2.parquet", uuidOf(compacted.fileName))));
+  // The rows keep their sequence numbers, and key 1 is deleted.
+  const auto [fileType, fileFieldIds] =
+      primaryKeyFileColumns(*tableType, /*thinMode=*/false);
+  const auto rows = readDataFile(
+      written.paths.at(compacted.fileName),
+      dwio::common::FileFormat::PARQUET,
+      fileType,
+      fileFieldIds);
+  velox::test::assertEqualVectors(
+      makeFlatVector<int64_t>({2, 3, 4, 5}), rows->childAt("id"));
+  velox::test::assertEqualVectors(
+      makeFlatVector<int32_t>({21, 30, 40, 50}), rows->childAt("v"));
+  velox::test::assertEqualVectors(
+      makeFlatVector<int64_t>({3, 2, 4, 6}), rows->childAt("_SEQUENCE_NUMBER"));
+  velox::test::assertEqualVectors(
+      makeFlatVector<int8_t>({0, 0, 0, 0}), rows->childAt("_VALUE_KIND"));
+}
+
+// A compaction moves new files that overlap no other file to the highest level
+// without rewriting them, and a later one merges them with a file that overlaps
+// both. The files stay on disk under the names that the append snapshot adds.
+TEST_F(PaimonDataSinkTest, primaryKeyCompactionRewritesMovedFiles) {
+  const auto tableType = primaryKeyTableType();
+  const auto written = write(
+      makeHandle({
+          .rowType = tableType,
+          .primaryKeys = {"name", "id"},
+          .options =
+              {{"bucket", "1"},
+               {"rowkind.field", "kind"},
+               {"write-buffer-size", "1 b"},
+               // Moves files of any size.
+               {"target-file-size", "1 b"},
+               {"num-sorted-run.compaction-trigger", "2"},
+               {"compaction.max-size-amplification-percent", "0"}},
+          .restore = std::make_shared<RecordingWriteRestore>(
+              PaimonWriteRestore::Bucket{}),
+      }),
+      {makeKeyRows({1, 2}, {10, 20}, {"+I", "+I"}),
+       makeKeyRows({10, 11}, {100, 110}, {"+I", "+I"}),
+       makeKeyRows({2, 10}, {21, 101}, {"+I", "+I"})});
+  ASSERT_EQ(written.messages.size(), 1);
+  const auto& message = written.messages[0];
+  const auto& newFiles = message.dataIncrement.newFiles;
+  // The first compaction writes no file, so the numbers have no gap.
+  EXPECT_THAT(
+      maskedFileNames(newFiles),
+      testing::ElementsAre(
+          "data-<uuid>-0.parquet",
+          "data-<uuid>-1.parquet",
+          "data-<uuid>-2.parquet"));
+  for (const auto& file : newFiles) {
+    EXPECT_TRUE(written.paths.contains(file.fileName));
+  }
+  // Removes the moved files at level 0, where the append snapshot adds them.
+  EXPECT_THAT(
+      message.compactIncrement.filesToRemove,
+      testing::UnorderedElementsAreArray(newFiles));
+  ASSERT_EQ(message.compactIncrement.filesToAdd.size(), 1);
+  const auto& compacted = message.compactIncrement.filesToAdd[0];
+  EXPECT_EQ(maskUuid(compacted.fileName), "data-<uuid>-3.parquet");
+  EXPECT_EQ(compacted.level, 2);
+  const auto [fileType, fileFieldIds] =
+      primaryKeyFileColumns(*tableType, /*thinMode=*/false);
+  const auto rows = readDataFile(
+      written.paths.at(compacted.fileName),
+      dwio::common::FileFormat::PARQUET,
+      fileType,
+      fileFieldIds);
+  velox::test::assertEqualVectors(
+      makeFlatVector<int64_t>({1, 2, 10, 11}), rows->childAt("id"));
+  velox::test::assertEqualVectors(
+      makeFlatVector<int32_t>({10, 21, 101, 110}), rows->childAt("v"));
+}
+
+// Writes of the buffered rows and compactions write 'write.batch-size' rows to
+// a data file at a time, and the file rolls over at 'target-file-size' after
+// each batch. The second write of the buffered rows overlaps every file of the
+// first, so a compaction rewrites them all.
+TEST_F(PaimonDataSinkTest, primaryKeyWriteBatchSize) {
+  struct TestParam {
+    std::optional<std::string> batchSize;
+    // Rows of each file that the two writes of the buffered rows add.
+    std::vector<int64_t> newFileRowCounts;
+    // Rows of each file that the compaction adds.
+    std::vector<int64_t> compactedFileRowCounts;
+
+    std::string debugString() const {
+      return fmt::format("batchSize {}", batchSize.value_or("default"));
+    }
+  };
+  const std::vector<TestParam> testSettings = {
+      {std::nullopt, {5, 2}, {5}},
+      {"2", {2, 2, 1, 2}, {2, 2, 1}},
+  };
+  const auto rowCounts =
+      [](const std::vector<PaimonCommitMessage::DataFile>& files) {
+        std::vector<int64_t> counts;
+        counts.reserve(files.size());
+        for (const auto& file : files) {
+          counts.emplace_back(file.rowCount);
+        }
+        return counts;
+      };
+  const std::vector<RowVectorPtr> batches = {
+      makeKeyRows(
+          {1, 2, 3, 4, 5},
+          {10, 20, 30, 40, 50},
+          {"+I", "+I", "+I", "+I", "+I"}),
+      makeKeyRows({1, 5}, {11, 51}, {"+I", "+I"}),
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    tableDirectory_ = common::testutil::TempDirectoryPath::create();
+    std::unordered_map<std::string, std::string> options{
+        {PaimonTableOptions::kBucket, "1"},
+        {PaimonTableOptions::kRowKindField, "kind"},
+        {PaimonTableOptions::kWriteBufferSize, "1 b"},
+        {PaimonTableOptions::kTargetFileSize, "1 b"},
+        {PaimonTableOptions::kNumSortedRunCompactionTrigger, "2"},
+        {PaimonTableOptions::kCompactionMaxSizeAmplificationPercent, "0"},
+    };
+    if (testData.batchSize.has_value()) {
+      options.emplace(PaimonTableOptions::kWriteBatchSize, *testData.batchSize);
+    }
+    const auto written = write(
+        makeHandle({
+            .rowType = primaryKeyTableType(),
+            .primaryKeys = {"name", "id"},
+            .options = std::move(options),
+            .restore = std::make_shared<RecordingWriteRestore>(
+                PaimonWriteRestore::Bucket{}),
+        }),
+        batches);
+    ASSERT_EQ(written.messages.size(), 1);
+    const auto& message = written.messages[0];
+    EXPECT_EQ(
+        rowCounts(message.dataIncrement.newFiles), testData.newFileRowCounts);
+    EXPECT_EQ(
+        rowCounts(message.compactIncrement.filesToAdd),
+        testData.compactedFileRowCounts);
+  }
+}
+
+// A compaction reads files whose key ranges do not overlap as several sections,
+// in the order of their keys rather than of the writes, and merges small files
+// into one.
+TEST_F(PaimonDataSinkTest, primaryKeyCompactionSections) {
+  const auto tableType = primaryKeyTableType();
+  const auto written = write(
+      makeHandle({
+          .rowType = tableType,
+          .primaryKeys = {"name", "id"},
+          .options =
+              {{"bucket", "1"},
+               {"rowkind.field", "kind"},
+               {"write-buffer-size", "1 b"},
+               {"num-sorted-run.compaction-trigger", "2"},
+               {"compaction.max-size-amplification-percent", "0"}},
+          .restore = std::make_shared<RecordingWriteRestore>(
+              PaimonWriteRestore::Bucket{}),
+      }),
+      {makeKeyRows({300, 301}, {30, 31}, {"+I", "+I"}),
+       makeKeyRows({-5, 4}, {-50, 40}, {"+I", "+I"})});
+  ASSERT_EQ(written.messages.size(), 1);
+  const auto& message = written.messages[0];
+  EXPECT_EQ(message.dataIncrement.newFiles.size(), 2);
+  ASSERT_EQ(message.compactIncrement.filesToAdd.size(), 1);
+  const auto [fileType, fileFieldIds] =
+      primaryKeyFileColumns(*tableType, /*thinMode=*/false);
+  const auto rows = readDataFile(
+      written.paths.at(message.compactIncrement.filesToAdd[0].fileName),
+      dwio::common::FileFormat::PARQUET,
+      fileType,
+      fileFieldIds);
+  velox::test::assertEqualVectors(
+      makeFlatVector<int64_t>({-5, 4, 300, 301}), rows->childAt("id"));
+  velox::test::assertEqualVectors(
+      makeFlatVector<int64_t>({2, 3, 0, 1}), rows->childAt("_SEQUENCE_NUMBER"));
+}
+
+// Compactions of primary-key tables merge keys and rewrite rows with all the
+// digits of their timestamps, whatever precision the session reads them with:
+// keys 1 microsecond apart stay apart. The compaction merges the files of the
+// 2 batches, whose keys overlap.
+TEST_F(PaimonDataSinkTest, primaryKeyCompactionTimestamps) {
+  const auto rowType = ROW({"ts", "v"}, TIMESTAMP());
+  const auto written = write(
+      makeHandle({
+          .rowType = rowType,
+          .timestampPrecisions = {{"ts", 6}, {"v", 9}},
+          .primaryKeys = {"ts"},
+          .options =
+              {{"bucket", "1"},
+               {"write-buffer-size", "1 b"},
+               {"num-sorted-run.compaction-trigger", "2"},
+               {"compaction.max-size-amplification-percent", "0"}},
+          .restore = std::make_shared<RecordingWriteRestore>(
+              PaimonWriteRestore::Bucket{}),
+      }),
+      {makeRowVector(
+           rowType->names(),
+           {makeFlatVector<Timestamp>(
+                {Timestamp(1, 1'000), Timestamp(1, 2'000)}),
+            makeFlatVector<Timestamp>(
+                {Timestamp(10, 123'456'789), Timestamp(20, 1)})}),
+       makeRowVector(
+           rowType->names(),
+           {makeFlatVector<Timestamp>({Timestamp(1, 1'000)}),
+            makeFlatVector<Timestamp>({Timestamp(30, 999'999'999)})})});
+  ASSERT_EQ(written.messages.size(), 1);
+  const auto& compacted = written.messages[0].compactIncrement.filesToAdd;
+  ASSERT_EQ(compacted.size(), 1);
+  velox::test::assertEqualVectors(
+      makeRowVector(
+          rowType->names(),
+          {makeFlatVector<Timestamp>(
+               {Timestamp(1, 1'000), Timestamp(1, 2'000)}),
+           makeFlatVector<Timestamp>(
+               {Timestamp(30, 999'999'999), Timestamp(20, 1)})}),
+      readDataFile(
+          written.paths.at(compacted[0].fileName),
+          dwio::common::FileFormat::PARQUET,
+          rowType,
+          makeFieldIds(*rowType)));
+}
+
+TEST_F(PaimonDataSinkTest, primaryKeyCompactionWithMaxTrigger) {
+  const auto written = write(
+      makeHandle({
+          .rowType = primaryKeyTableType(),
+          .primaryKeys = {"name", "id"},
+          .options =
+              {{"bucket", "1"},
+               {"num-sorted-run.compaction-trigger", "2147483647"},
+               {"compaction.force-up-level-0", "true"}},
+          .restore = std::make_shared<RecordingWriteRestore>(
+              PaimonWriteRestore::Bucket{}),
+      }),
+      {makeKeyRows({1}, {10}, {"+I"})});
+  ASSERT_EQ(written.messages.size(), 1);
+  const auto& compacted = written.messages[0].compactIncrement.filesToAdd;
+  ASSERT_EQ(compacted.size(), 1);
+  EXPECT_EQ(compacted[0].level, std::numeric_limits<int32_t>::max() - 1);
+}
+
+// The writer compacts the files of the bucket before the write with its new
+// files: a full compaction merges the file of an earlier write and the new
+// file into a file of the highest level.
+TEST_F(PaimonDataSinkTest, primaryKeyCompactionRestore) {
+  const auto tableType = primaryKeyTableType();
+  const std::unordered_map<std::string, std::string> options{
+      {"bucket", "1"},
+      {"rowkind.field", "kind"},
+      {"num-sorted-run.compaction-trigger", "2"},
+      {"compaction.max-size-amplification-percent", "0"},
+  };
+  auto writeOnlyOptions = options;
+  writeOnlyOptions.emplace("write-only", "true");
+  const auto first = write(
+      makeHandle({
+          .rowType = tableType,
+          .primaryKeys = {"name", "id"},
+          .options = writeOnlyOptions,
+          .restore = std::make_shared<RecordingWriteRestore>(
+              PaimonWriteRestore::Bucket{}),
+      }),
+      {makeKeyRows({1, 2, 3}, {10, 20, 30}, {"+I", "+I", "+I"})});
+  ASSERT_EQ(first.messages.size(), 1);
+  ASSERT_EQ(first.messages[0].dataIncrement.newFiles.size(), 1);
+  const auto restoredFile = first.messages[0].dataIncrement.newFiles[0];
+
+  const auto written = write(
+      makeHandle({
+          .rowType = tableType,
+          .primaryKeys = {"name", "id"},
+          .options = options,
+          .restore = std::make_shared<RecordingWriteRestore>(
+              PaimonWriteRestore::Bucket{
+                  .totalBuckets = 1,
+                  .maxSequenceNumber = restoredFile.maxSequenceNumber,
+                  .dataFiles = {restoredFile},
+              }),
+      }),
+      {makeKeyRows({2, 3}, {21, 0}, {"+I", "-D"})});
+  ASSERT_EQ(written.messages.size(), 1);
+  const auto& message = written.messages[0];
+  ASSERT_EQ(message.dataIncrement.newFiles.size(), 1);
+  EXPECT_THAT(
+      message.compactIncrement.filesToRemove,
+      testing::UnorderedElementsAre(
+          restoredFile, message.dataIncrement.newFiles[0]));
+  ASSERT_EQ(message.compactIncrement.filesToAdd.size(), 1);
+  const auto& compacted = message.compactIncrement.filesToAdd[0];
+  EXPECT_EQ(compacted.level, 2);
+  EXPECT_EQ(compacted.rowCount, 2);
+  EXPECT_EQ(compacted.minSequenceNumber, 0);
+  EXPECT_EQ(compacted.maxSequenceNumber, 3);
+  const auto [fileType, fileFieldIds] =
+      primaryKeyFileColumns(*tableType, /*thinMode=*/false);
+  const auto rows = readDataFile(
+      written.paths.at(compacted.fileName),
+      dwio::common::FileFormat::PARQUET,
+      fileType,
+      fileFieldIds);
+  velox::test::assertEqualVectors(
+      makeFlatVector<int64_t>({1, 2}), rows->childAt("id"));
+  velox::test::assertEqualVectors(
+      makeFlatVector<int32_t>({10, 21}), rows->childAt("v"));
+  velox::test::assertEqualVectors(
+      makeFlatVector<int64_t>({0, 3}), rows->childAt("_SEQUENCE_NUMBER"));
+}
+
+// A compaction into a level below the highest level that has files keeps
+// DELETE rows, which delete the rows of their keys in the higher levels. With
+// a size ratio of -100%, universal compaction picks runs only by their number:
+// once the bucket has 3, it compacts the 2 level-0 files into level 1, above
+// the restored file of level 2, which the write does not read.
+TEST_F(PaimonDataSinkTest, primaryKeyCompactionKeepsDeletes) {
+  const auto tableType = primaryKeyTableType();
+  auto key = PaimonBinaryWriter::row(2);
+  key.writeBinary(0, "a");
+  key.writeLong(1, 100);
+  PaimonCommitMessage::DataFile restoredFile;
+  restoredFile.fileName = "data-restored-0.parquet";
+  restoredFile.fileSize = 1'000;
+  restoredFile.rowCount = 1;
+  restoredFile.minKey = PaimonBinaryRow::serialize(2, key.complete());
+  restoredFile.maxKey = restoredFile.minKey;
+  restoredFile.schemaId = 3;
+  restoredFile.level = 2;
+  const auto written = write(
+      makeHandle({
+          .rowType = tableType,
+          .primaryKeys = {"name", "id"},
+          .options =
+              {{"bucket", "1"},
+               {"rowkind.field", "kind"},
+               {"write-buffer-size", "1 b"},
+               {"num-sorted-run.compaction-trigger", "2"},
+               {"compaction.size-ratio", "-100"},
+               {"compaction.max-size-amplification-percent", "1000000"}},
+          .restore = std::make_shared<RecordingWriteRestore>(
+              PaimonWriteRestore::Bucket{
+                  .totalBuckets = 1,
+                  .maxSequenceNumber = 9,
+                  .dataFiles = {restoredFile},
+              }),
+      }),
+      {makeKeyRows({1, 2}, {10, 20}, {"+I", "+I"}),
+       makeKeyRows({1}, {0}, {"-D"})});
+  ASSERT_EQ(written.messages.size(), 1);
+  const auto& message = written.messages[0];
+  EXPECT_THAT(
+      message.compactIncrement.filesToRemove,
+      testing::UnorderedElementsAreArray(message.dataIncrement.newFiles));
+  ASSERT_EQ(message.compactIncrement.filesToAdd.size(), 1);
+  const auto& compacted = message.compactIncrement.filesToAdd[0];
+  EXPECT_EQ(compacted.level, 1);
+  EXPECT_EQ(compacted.rowCount, 2);
+  EXPECT_EQ(compacted.deleteRowCount, 1);
+  const auto [fileType, fileFieldIds] =
+      primaryKeyFileColumns(*tableType, /*thinMode=*/false);
+  const auto rows = readDataFile(
+      written.paths.at(compacted.fileName),
+      dwio::common::FileFormat::PARQUET,
+      fileType,
+      fileFieldIds);
+  velox::test::assertEqualVectors(
+      makeFlatVector<int64_t>({1, 2}), rows->childAt("id"));
+  velox::test::assertEqualVectors(
+      makeFlatVector<int64_t>({12, 11}), rows->childAt("_SEQUENCE_NUMBER"));
+  velox::test::assertEqualVectors(
+      makeFlatVector<int8_t>(
+          {static_cast<int8_t>(PaimonRowKind::kDelete),
+           static_cast<int8_t>(PaimonRowKind::kInsert)}),
+      rows->childAt("_VALUE_KIND"));
+}
+
+// Writes add level-0 files only with the 'write-only' table option, or with
+// the session property 'write_compaction' false.
+TEST_F(PaimonDataSinkTest, primaryKeyCompactionOff) {
+  struct TestParam {
+    std::unordered_map<std::string, std::string> options;
+    std::string writeCompaction;
+
+    std::string debugString() const {
+      return fmt::format(
+          "options {}, write_compaction {}",
+          fmt::join(options, ", "),
+          writeCompaction);
+    }
+  };
+  const std::vector<TestParam> testSettings = {
+      {{{"write-only", "true"}}, "true"},
+      {{{"write.compaction-skip", "true"}}, "true"},
+      {{}, "false"},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    tableDirectory_ = common::testutil::TempDirectoryPath::create();
+    sessionProperties_->set(
+        PaimonConfig::kWriteCompactionSession, testData.writeCompaction);
+    auto options = testData.options;
+    options.insert({
+        {"bucket", "1"},
+        {"write-buffer-size", "1 b"},
+        {"num-sorted-run.compaction-trigger", "2"},
+        {"compaction.max-size-amplification-percent", "0"},
+    });
+    const auto written = write(
+        makeHandle({
+            .rowType = primaryKeyTableType(),
+            .primaryKeys = {"name", "id"},
+            .options = options,
+            .restore = std::make_shared<RecordingWriteRestore>(
+                PaimonWriteRestore::Bucket{}),
+        }),
+        {makeKeyRows({1}, {10}, {"+I"}),
+         makeKeyRows({2}, {20}, {"+I"}),
+         makeKeyRows({3}, {30}, {"+I"})});
+    ASSERT_EQ(written.messages.size(), 1);
+    EXPECT_EQ(written.messages[0].dataIncrement.newFiles.size(), 3);
+    EXPECT_EQ(
+        written.messages[0].compactIncrement,
+        PaimonCommitMessage::CompactIncrement{});
+  }
+}
+
+TEST_F(PaimonDataSinkTest, primaryKeyCompactionErrors) {
+  const auto makeSink =
+      [&](std::unordered_map<std::string, std::string> options,
+          const PaimonWriteRestore::Bucket& bucket) {
+        options.emplace("bucket", "1");
+        const auto handle = makeHandle({
+            .rowType = primaryKeyTableType(),
+            .primaryKeys = {"name", "id"},
+            .options = std::move(options),
+            .restore = std::make_shared<RecordingWriteRestore>(bucket),
+        });
+        return connector_->createDataSink(
+            handle->rowType(),
+            handle,
+            connectorQueryCtx_.get(),
+            CommitStrategy::kNoCommit);
+      };
+  // Paimon Java's compactions drop expired rows.
+  VELOX_ASSERT_THROW(
+      makeSink(
+          {{"record-level.expire-time", "1 d"},
+           {"record-level.time-field", "seq"}},
+          {}),
+      "Paimon write compactions do not support the table option: "
+      "record-level.expire-time");
+  VELOX_ASSERT_THROW(
+      makeSink({{"sequence.snapshot-ordering", "true"}}, {}),
+      "Paimon write compactions do not support the table option: "
+      "sequence.snapshot-ordering");
+  EXPECT_NE(
+      makeSink(
+          {{"record-level.expire-time", "1 d"},
+           {"record-level.time-field", "seq"},
+           {"write-only", "true"}},
+          {}),
+      nullptr);
+  // The writer of a bucket checks the settings of its compactions.
+  VELOX_ASSERT_THROW(
+      makeSink({{"num-sorted-run.compaction-trigger", "0"}}, {})
+          ->appendData(makeKeyRows({1}, {10}, {"+I"})),
+      "Paimon table option 'num-sorted-run.compaction-trigger' must be "
+      "positive");
+  VELOX_ASSERT_THROW(
+      makeSink({{"num-levels", "1"}}, {})
+          ->appendData(makeKeyRows({1}, {10}, {"+I"})),
+      "Paimon tables must have at least 2 levels");
+  // A write that compacts needs the files of a bucket that has files.
+  const PaimonWriteRestore::Bucket bucketWithoutFiles{
+      .totalBuckets = 1, .maxSequenceNumber = 5};
+  VELOX_ASSERT_THROW(
+      makeSink({}, bucketWithoutFiles)
+          ->appendData(makeKeyRows({1}, {10}, {"+I"})),
+      "Paimon write restore must return the data files of a bucket that has "
+      "files when writes compact: max sequence number 5");
+  makeSink({{"write-only", "true"}}, bucketWithoutFiles)
+      ->appendData(makeKeyRows({1}, {10}, {"+I"}));
 }
 
 TEST_F(PaimonDataSinkTest, primaryKeyErrors) {
