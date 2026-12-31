@@ -24,7 +24,6 @@
 
 #include "velox/common/memory/MemoryArbitrator.h"
 #include "velox/common/testutil/TestValue.h"
-#include "velox/exec/MemoryReclaimer.h"
 #include "velox/exec/OperatorType.h"
 #include "velox/exec/Task.h"
 
@@ -321,11 +320,6 @@ void PythonCall::initialize() {
   addRuntimeStat(
       PythonCallStatNames::kNumFunctions,
       RuntimeCounter(workerOptions_.functions.size()));
-  // Charges the worker's memory next to the operator's own allocations.
-  workerPool_ = pool()->parent()->addLeafChild(
-      fmt::format("{}.pythonWorker", pool()->name()),
-      /*threadSafe=*/true,
-      exec::MemoryReclaimer::create());
 }
 
 bool PythonCall::needsInput() const {
@@ -395,16 +389,38 @@ void PythonCall::accountForWorker() {
   auto stats = worker_->processStats();
   common::testutil::TestValue::adjust(
       "facebook::velox::exec::PythonCall::accountForWorker", &stats);
-  // The worker's memory and the results buffered from it, which live outside
-  // any pool.
+  recordWorkerTime(stats);
+  // The worker's private memory and the results buffered from it, which live
+  // outside any pool.
   const auto workerBytes =
-      folly::to<int64_t>(stats.residentMemoryBytes + worker_->bufferedBytes());
+      folly::to<int64_t>(stats.privateMemoryBytes + worker_->bufferedBytes());
   if (workerBytes > workerMemoryBytes_) {
-    workerPool_->reportExternalAllocation(workerBytes - workerMemoryBytes_);
+    pool()->reportExternalAllocation(workerBytes - workerMemoryBytes_);
   } else if (workerBytes < workerMemoryBytes_) {
-    workerPool_->reportExternalFree(workerMemoryBytes_ - workerBytes);
+    pool()->reportExternalFree(workerMemoryBytes_ - workerBytes);
   }
   workerMemoryBytes_ = workerBytes;
+}
+
+void PythonCall::recordWorkerTime(
+    const python::PythonWorker::ProcessStats& stats) {
+  // The final CPU time the worker reports may be below the last read from
+  // /proc.
+  const auto cpuNanos = std::max(stats.cpuNanos, recordedWorkerCpuNanos_);
+  const auto wallNanos =
+      std::max(stats.busyWallNanos, recordedWorkerWallNanos_);
+  if (cpuNanos == recordedWorkerCpuNanos_ &&
+      wallNanos == recordedWorkerWallNanos_) {
+    return;
+  }
+  stats_.wlock()->backgroundTiming.add(
+      CpuWallTiming{
+          .count = 1,
+          .wallNanos = wallNanos - recordedWorkerWallNanos_,
+          .cpuNanos = cpuNanos - recordedWorkerCpuNanos_,
+      });
+  recordedWorkerCpuNanos_ = cpuNanos;
+  recordedWorkerWallNanos_ = wallNanos;
 }
 
 RowVectorPtr PythonCall::getOutput() {
@@ -478,9 +494,7 @@ void PythonCall::close() {
     // A worker that returned every result answers END with its final stats.
     worker_->stop(/*waitForEnd=*/noMoreInput_ && pending_.empty());
     const auto stats = worker_->processStats();
-    addRuntimeStat(
-        PythonCallStatNames::kWorkerCpuNanos,
-        RuntimeCounter(stats.cpuNanos, RuntimeCounter::Unit::kNanos));
+    recordWorkerTime(stats);
     addRuntimeStat(
         PythonCallStatNames::kWorkerPeakMemoryBytes,
         RuntimeCounter(stats.peakMemoryBytes, RuntimeCounter::Unit::kBytes));
@@ -489,10 +503,9 @@ void PythonCall::close() {
   pending_.clear();
   workerResults_ = nullptr;
   if (workerMemoryBytes_ > 0) {
-    workerPool_->reportExternalFree(workerMemoryBytes_);
+    pool()->reportExternalFree(workerMemoryBytes_);
     workerMemoryBytes_ = 0;
   }
-  workerPool_.reset();
   Operator::close();
 }
 
