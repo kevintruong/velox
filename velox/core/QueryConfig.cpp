@@ -184,6 +184,7 @@ const std::vector<config::ConfigProperty>& QueryConfig::registeredProperties() {
     VELOX_REGISTER_QUERY_CONFIG(kSpillNumMaxMergeFiles);
     VELOX_REGISTER_QUERY_CONFIG(kSpillPrefixSortEnabled);
     VELOX_REGISTER_QUERY_CONFIG(kSpillPrefixSortMaxBytes);
+    VELOX_REGISTER_QUERY_CONFIG(kSpillParallelMergeEnabled);
     VELOX_REGISTER_QUERY_CONFIG(kSpillWriteBufferSize);
     VELOX_REGISTER_QUERY_CONFIG(kSpillReadBufferSize);
     VELOX_REGISTER_QUERY_CONFIG(kSpillFileCreateConfig);
@@ -212,6 +213,8 @@ const std::vector<config::ConfigProperty>& QueryConfig::registeredProperties() {
     VELOX_REGISTER_QUERY_CONFIG(kScanAdaptiveBloomFilterPassPercent);
     VELOX_REGISTER_QUERY_CONFIG(kBypassHashProbeBloomFilterMinRows);
     VELOX_REGISTER_QUERY_CONFIG(kBypassHashProbeBloomFilterMinPct);
+    VELOX_REGISTER_QUERY_CONFIG(kHashProbeDictionaryBuildMaxRows);
+    VELOX_REGISTER_QUERY_CONFIG(kHashProbeDictionaryBuildMinRowBytes);
     VELOX_REGISTER_QUERY_CONFIG(kMinTableRowsForParallelJoinBuild);
 
     // Debug and validation.
@@ -232,6 +235,7 @@ const std::vector<config::ConfigProperty>& QueryConfig::registeredProperties() {
     VELOX_REGISTER_QUERY_CONFIG(kPrefixSortNormalizedKeyMaxBytes);
     VELOX_REGISTER_QUERY_CONFIG(kPrefixSortMinRows);
     VELOX_REGISTER_QUERY_CONFIG(kPrefixSortMaxStringPrefixLength);
+    VELOX_REGISTER_QUERY_CONFIG(kPrefixSortPackedPrefixEnabled);
 
     // Query trace.
     VELOX_REGISTER_QUERY_CONFIG(kQueryTraceEnabled);
