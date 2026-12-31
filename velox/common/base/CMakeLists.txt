@@ -35,6 +35,7 @@ velox_add_library(
   ConcurrentRuntimeStatWriter.cpp
   Counters.cpp
   Fs.cpp
+  IdentityProjection.cpp
   PeriodicStatsReporter.cpp
   RandomUtil.cpp
   RuntimeMetrics.cpp
@@ -49,6 +50,7 @@ velox_add_library(
   AdmissionController.h
   BitSet.h
   BitUtil.h
+  BloomFilterBypassPolicy.h
   BloomFilter.h
   CheckedArithmetic.h
   ClassName.h

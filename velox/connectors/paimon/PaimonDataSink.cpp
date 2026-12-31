@@ -38,13 +38,14 @@
 #include "velox/common/memory/MemoryArbitrator.h"
 #include "velox/common/time/Timer.h"
 #include "velox/connectors/paimon/PaimonBinaryRow.h"
-#include "velox/connectors/paimon/PaimonChars.h"
 #include "velox/connectors/paimon/PaimonCommitMessage.h"
 #include "velox/connectors/paimon/PaimonConstants.h"
 #include "velox/connectors/paimon/PaimonFileIndexWriter.h"
 #include "velox/connectors/paimon/PaimonMergeTreeWriter.h"
+#include "velox/connectors/paimon/PaimonTableOptions.h"
 #include "velox/connectors/paimon/aggregate/PaimonValues.h"
 #include "velox/dwio/common/FileSink.h"
+#include "velox/exec/MemoryReclaimer.h"
 #include "velox/functions/lib/Utf8Utils.h"
 #include "velox/type/Variant.h"
 #include "velox/vector/DecodedVector.h"
@@ -84,30 +85,27 @@ RowTypePtr selectColumns(
   return ROW(std::vector<std::string>(names), std::move(types));
 }
 
-// Returns the Paimon precision of column 'channel' of the table of 'handle' if
-// it is a TIMESTAMP, or else 0.
-int32_t timestampPrecision(
-    const PaimonInsertTableHandle& handle,
-    column_index_t channel) {
-  const auto& rowType = *handle.rowType();
-  if (rowType.childAt(channel)->kind() != TypeKind::TIMESTAMP) {
-    return 0;
+// Returns the columns of the input of a write to the table of 'handle': the
+// columns of the table, and then the row kind column if the write has one.
+RowTypePtr writeInputType(const PaimonInsertTableHandle& handle) {
+  if (!handle.rowKindColumn().has_value()) {
+    return handle.rowType();
   }
-  return handle.timestampPrecision(rowType.nameOf(channel));
+  auto names = handle.rowType()->names();
+  auto types = handle.rowType()->children();
+  names.emplace_back(handle.rowKindColumn().value());
+  types.emplace_back(TINYINT());
+  return ROW(std::move(names), std::move(types));
 }
 
-// Returns the channel and the length of each CHAR column of the table of
-// 'handle'.
-std::vector<std::pair<column_index_t, int32_t>> charColumns(
+// Returns the channels of the input that the writers of the table of
+// 'handle' take: all columns of the table, since Paimon data files hold the
+// partition columns too, and the row kind column, which the writers of a
+// primary-key table read the row kinds from.
+std::vector<column_index_t> dataChannels(
     const PaimonInsertTableHandle& handle) {
-  const auto& rowType = *handle.rowType();
-  std::vector<std::pair<column_index_t, int32_t>> columns;
-  for (column_index_t i = 0; i < rowType.size(); ++i) {
-    if (const auto length = handle.charLength(rowType.nameOf(i)); length > 0) {
-      columns.emplace_back(i, length);
-    }
-  }
-  return columns;
+  const auto inputType = writeInputType(handle);
+  return columnChannels(*inputType, inputType->names());
 }
 
 // Returns a computer of the partitions of the table of 'handle' that names a
@@ -119,13 +117,11 @@ std::unique_ptr<PaimonPartitionComputer> makePartitionComputer(
   if (handle.partitionKeys().empty()) {
     return nullptr;
   }
-  const auto& rowType = *handle.rowType();
   std::vector<PaimonPartitionComputer::Key> keys;
   keys.reserve(handle.partitionKeys().size());
   for (const auto& name : handle.partitionKeys()) {
-    const auto channel = rowType.getChildIdx(name);
-    keys.push_back(
-        {name, rowType.childAt(channel), timestampPrecision(handle, channel)});
+    const auto& type = handle.columnType(name);
+    keys.push_back({name, type.veloxType, type.precision});
   }
   return std::make_unique<PaimonPartitionComputer>(
       std::move(keys),
@@ -142,16 +138,11 @@ std::unique_ptr<core::PartitionFunction> makeBucketFunction(
     return nullptr;
   }
   const auto& rowType = *handle.rowType();
-  // appendData() pads the CHAR columns before it computes the buckets, so the
-  // keys take no CHAR lengths.
   std::vector<PaimonBucketFunction::Key> keys;
   keys.reserve(writeOptions.bucketKeys.size());
   for (const auto& name : writeOptions.bucketKeys) {
-    const auto channel = rowType.getChildIdx(name);
-    keys.push_back(
-        {channel,
-         rowType.childAt(channel),
-         timestampPrecision(handle, channel)});
+    const auto& type = handle.columnType(name);
+    keys.push_back({rowType.getChildIdx(name), type.veloxType, type.precision});
   }
   // The sink takes the bucket of each row as is: it picks the writer and the
   // 'bucket-N' directory of the row, and the commit message records it. Only
@@ -162,6 +153,81 @@ std::unique_ptr<core::PartitionFunction> makeBucketFunction(
       writeOptions.numBuckets,
       std::move(keys),
       /*bucketToPartition=*/std::vector<int32_t>{});
+}
+
+// Returns the handle of the table of 'handle' that the compactions of the
+// writes read through the connector 'connectorId', or nullptr if the writes do
+// not compact: writes to append-only tables without fixed buckets, with the
+// 'write-only' table option, or with the session property of 'config' off in
+// 'connectorQueryCtx'.
+std::shared_ptr<const PaimonTableHandle> makeCompactionTableHandle(
+    const PaimonInsertTableHandle& handle,
+    const PaimonConfig& config,
+    const ConnectorQueryCtx& connectorQueryCtx,
+    const std::string& connectorId) {
+  const auto& writeOptions = handle.writeOptions();
+  const auto& primaryKeyOptions = writeOptions.primaryKeyOptions;
+  const auto& appendCompaction = writeOptions.appendCompaction;
+  const bool writeOnly = primaryKeyOptions.has_value()
+      ? primaryKeyOptions->compaction.writeOnly
+      : !appendCompaction.has_value() || appendCompaction->writeOnly;
+  if (writeOnly ||
+      !config.writeCompaction(connectorQueryCtx.sessionProperties())) {
+    return nullptr;
+  }
+  const auto& options = handle.options();
+  const auto booleanOption = [&](const std::string& key, bool defaultValue) {
+    const auto it = options.find(key);
+    return it == options.end()
+        ? defaultValue
+        : PaimonTableOptions::parseBoolean(it->first, it->second);
+  };
+  if (primaryKeyOptions.has_value()) {
+    // Paimon Java drops the expired rows of the files that it compacts.
+    if (options.contains(PaimonTableOptions::kRecordLevelExpireTime)) {
+      VELOX_NYI(
+          "Paimon write compactions do not support the table option: {}",
+          PaimonTableOptions::kRecordLevelExpireTime);
+    }
+    if (primaryKeyOptions->mergeOptions.sequenceSnapshotOrdering) {
+      VELOX_NYI(
+          "Paimon write compactions do not support the table option: {}",
+          PaimonTableOptions::kSequenceSnapshotOrdering);
+    }
+  } else if (booleanOption(
+                 PaimonTableOptions::kDeletionVectorsEnabled, false)) {
+    // Paimon Java's compactions read the files without the rows that the
+    // deletion vectors of the bucket delete, and drop the vectors of the files
+    // that they rewrite.
+    VELOX_NYI(
+        "Paimon write compactions do not support the table option: {}",
+        PaimonTableOptions::kDeletionVectorsEnabled);
+  } else if (
+      !booleanOption(PaimonTableOptions::kBucketAppendOrdered, true) &&
+      booleanOption(PaimonTableOptions::kClusteringIncremental, false)) {
+    // Paimon Java's BucketedAppendClusterManager sorts the files of a bucket
+    // by the clustering columns.
+    VELOX_NYI(
+        "Paimon write compactions do not support the table option: {}",
+        PaimonTableOptions::kClusteringIncremental);
+  }
+  return std::make_shared<PaimonTableHandle>(
+      connectorId,
+      handle.tablePath(),
+      handle.schemaId(),
+      handle.rowType(),
+      handle.fieldIds(),
+      primaryKeyOptions.has_value() ? PaimonTableType::kPrimaryKey
+                                    : PaimonTableType::kAppendOnly,
+      handle.partitionKeys(),
+      handle.options(),
+      common::SubfieldFilters{},
+      /*remainingFilter=*/nullptr,
+      std::vector<connector::FileColumnHandlePtr>{},
+      /*sampleRate=*/1.0,
+      /*dbName=*/"",
+      handle.primaryKeys(),
+      handle.schemas());
 }
 
 std::unique_ptr<hive::PartitionIdGenerator> makePartitionIdGenerator(
@@ -195,9 +261,9 @@ bool containsKind(const Type& type, TypeKind kind) {
 // table of 'handle' as INT64, or nullopt to store them as INT96. Paimon Java
 // reads an INT64 timestamp as milliseconds if its column has a precision of 3
 // or less, and as microseconds if 4 to 6. It reads an INT96 timestamp at any
-// precision. A Parquet file has one unit for all its timestamps, and the
-// precision of a timestamp in an ARRAY, MAP or ROW is unknown. Only Parquet
-// needs this: Nimble files store Velox timestamps at nanosecond precision.
+// precision. A Parquet file has one unit for all its timestamps. A table with a
+// timestamp in an ARRAY, MAP or ROW stores INT96 for now. Only Parquet needs
+// this: Nimble files store Velox timestamps at nanosecond precision.
 std::optional<TimestampPrecision> parquetTimestampUnit(
     const PaimonInsertTableHandle& handle) {
   const auto& rowType = *handle.rowType();
@@ -206,7 +272,7 @@ std::optional<TimestampPrecision> parquetTimestampUnit(
   for (column_index_t i = 0; i < rowType.size(); ++i) {
     const auto& type = rowType.childAt(i);
     if (type->kind() == TypeKind::TIMESTAMP) {
-      const auto precision = handle.timestampPrecision(rowType.nameOf(i));
+      const auto precision = handle.columnType(rowType.nameOf(i)).precision;
       if (precision <= kMaxMillisecondTimestampPrecision) {
         hasMillis = true;
       } else if (precision <= kMaxMicrosecondTimestampPrecision) {
@@ -230,7 +296,7 @@ std::optional<TimestampPrecision> parquetTimestampUnit(
 
 // Returns the columns of the data files of the table of 'handle'.
 RowTypePtr dataFileType(const PaimonInsertTableHandle& handle) {
-  return handle.writeOptions().primaryKey.has_value()
+  return handle.writeOptions().primaryKeyOptions.has_value()
       ? PaimonMergeTreeWriter::keyValueType(handle)
       : handle.rowType();
 }
@@ -238,7 +304,7 @@ RowTypePtr dataFileType(const PaimonInsertTableHandle& handle) {
 // Returns the field IDs of the columns of dataFileType('handle').
 std::vector<PaimonFieldId> dataFileFieldIds(
     const PaimonInsertTableHandle& handle) {
-  return handle.writeOptions().primaryKey.has_value()
+  return handle.writeOptions().primaryKeyOptions.has_value()
       ? PaimonMergeTreeWriter::keyValueFieldIds(handle)
       : handle.fieldIds();
 }
@@ -511,10 +577,8 @@ ValueStatsCollector::ValueStatsCollector(
   for (column_index_t i = 0; i < rowType_->size(); ++i) {
     const auto& type = *rowType_->childAt(i);
     auto& column = columns_.emplace_back(Column{.mode = modes[i]});
-    if (type.kind() == TypeKind::TIMESTAMP) {
-      column.timestampPrecision =
-          handle.timestampPrecision(rowType_->nameOf(i));
-    }
+    column.timestampPrecision =
+        handle.columnType(rowType_->nameOf(i)).precision;
     // The 'none' mode collects nothing, and 'counts' only the number of nulls.
     // The footer of a Parquet file has the statistics of the fields of an
     // ARRAY, MAP or ROW column and none of the column, so Paimon Java takes
@@ -708,7 +772,7 @@ std::vector<column_index_t> keyChannels(
     const PaimonInsertTableHandle& handle,
     column_index_t valueKindChannel) {
   std::vector<column_index_t> channels;
-  for (const auto& key : handle.writeOptions().primaryKey->keys) {
+  for (const auto& key : handle.writeOptions().primaryKeyOptions->keys) {
     channels.emplace_back(
         valueKindChannel + 1 + handle.rowType()->getChildIdx(key));
   }
@@ -720,11 +784,8 @@ std::vector<column_index_t> keyChannels(
 std::vector<int32_t> keyTimestampPrecisions(
     const PaimonInsertTableHandle& handle) {
   std::vector<int32_t> precisions;
-  for (const auto& key : handle.writeOptions().primaryKey->keys) {
-    precisions.emplace_back(
-        handle.rowType()->findChild(key)->kind() == TypeKind::TIMESTAMP
-            ? handle.timestampPrecision(key)
-            : 0);
+  for (const auto& key : handle.writeOptions().primaryKeyOptions->keys) {
+    precisions.emplace_back(handle.columnType(key).precision);
   }
   return precisions;
 }
@@ -780,7 +841,7 @@ PaimonDataSink::KeyStatsCollector::KeyStatsCollector(
     dwio::common::FileFormat format)
     : keyType_(selectColumns(
           *handle.rowType(),
-          handle.writeOptions().primaryKey->keys)),
+          handle.writeOptions().primaryKeyOptions->keys)),
       sequenceNumberChannel_(
           PaimonMergeTreeWriter::keyValueType(handle)->getChildIdx(
               PaimonSpecialFields::kSequenceNumberColumn)),
@@ -790,8 +851,8 @@ PaimonDataSink::KeyStatsCollector::KeyStatsCollector(
       stats_(
           handle,
           format,
-          handle.writeOptions().primaryKey->keys,
-          handle.writeOptions().primaryKey->keyStatsModes,
+          handle.writeOptions().primaryKeyOptions->keys,
+          handle.writeOptions().primaryKeyOptions->keyStatsModes,
           /*denseStore=*/false) {}
 
 void PaimonDataSink::KeyStatsCollector::add(const RowVector& rows) {
@@ -851,7 +912,6 @@ PaimonDataSink::KeyStatsCollector::finish() {
       .minSequenceNumber = minSequenceNumber_,
       .maxSequenceNumber = maxSequenceNumber_,
       .numDeletes = numDeletes_,
-      .numRows = numRows_,
   };
 }
 
@@ -888,7 +948,7 @@ class PaimonDataSink::FileMetaWriter : public dwio::common::Writer {
                 ? nullptr
                 : std::make_unique<PaimonFileIndexWriter>(handle, pool)),
         keyCollector_(
-            handle.writeOptions().primaryKey.has_value()
+            handle.writeOptions().primaryKeyOptions.has_value()
                 ? std::make_unique<KeyStatsCollector>(handle, format)
                 : nullptr),
         collector_(
@@ -907,6 +967,7 @@ class PaimonDataSink::FileMetaWriter : public dwio::common::Writer {
       keyCollector_->add(*rows);
     }
     addValues(*tableColumns(rows));
+    numRows_ += rows->size();
     writer_->write(data);
   }
 
@@ -922,17 +983,18 @@ class PaimonDataSink::FileMetaWriter : public dwio::common::Writer {
     setState(State::kClosed);
     auto metadata = writer_->close();
     auto stats = collector_.finish();
-    FileMeta meta{
+    FileMeta fileMeta{
+        .numRows = numRows_,
         .valueStats = std::move(stats.valueStats),
         .valueStatsColumns = std::move(stats.valueStatsColumns),
     };
     if (indexWriter_ != nullptr) {
-      meta.embeddedIndex = indexWriter_->serialize();
+      fileMeta.embeddedIndex = indexWriter_->serialize();
     }
     if (keyCollector_ != nullptr) {
-      meta.primaryKey = keyCollector_->finish();
+      fileMeta.primaryKey = keyCollector_->finish();
     }
-    onClose_(std::move(meta));
+    onClose_(std::move(fileMeta));
     return metadata;
   }
 
@@ -984,6 +1046,8 @@ class PaimonDataSink::FileMetaWriter : public dwio::common::Writer {
   // Null for an append-only table.
   const std::unique_ptr<KeyStatsCollector> keyCollector_;
   ValueStatsCollector collector_;
+  // Number of rows written to the file.
+  int64_t numRows_{0};
 };
 
 PaimonDataSink::PaimonDataSink(
@@ -991,7 +1055,10 @@ PaimonDataSink::PaimonDataSink(
     std::shared_ptr<const PaimonInsertTableHandle> insertTableHandle,
     const ConnectorQueryCtx* connectorQueryCtx,
     CommitStrategy commitStrategy,
-    std::shared_ptr<const PaimonConfig> paimonConfig)
+    std::shared_ptr<const PaimonConfig> paimonConfig,
+    const std::string& connectorId,
+    FileHandleFactory* fileHandleFactory,
+    folly::Executor* ioExecutor)
     : FileDataSink(
           std::move(inputType),
           connectorQueryCtx,
@@ -1002,10 +1069,7 @@ PaimonDataSink::PaimonDataSink(
           columnChannels(
               *insertTableHandle->rowType(),
               insertTableHandle->partitionKeys()),
-          // Paimon data files hold all columns, partition columns included.
-          columnChannels(
-              *insertTableHandle->rowType(),
-              insertTableHandle->rowType()->names()),
+          dataChannels(*insertTableHandle),
           std::max(insertTableHandle->writeOptions().numBuckets, 0),
           makeBucketFunction(*insertTableHandle),
           makePartitionIdGenerator(
@@ -1014,19 +1078,28 @@ PaimonDataSink::PaimonDataSink(
               *connectorQueryCtx),
           dwio::common::getWriterFactory(
               insertTableHandle->writeOptions().fileFormat),
-          // Rolls over after each write if 'target-file-size' is 0, as Paimon
-          // Java does after each check. 0 here would never roll over.
+          // The Parquet writer flushes its rows at this size, so that the
+          // PaimonRecordWriter of the bucket sees them in the size of the file
+          // and rolls the file over. 0, which 'target-file-size' may be, would
+          // turn the flushes off.
           static_cast<uint64_t>(std::max<int64_t>(
               insertTableHandle->writeOptions().targetFileSize,
               1)),
           /*partitionKeyAsLowerCase=*/false,
-          /*spillConfig=*/nullptr,
+          connectorQueryCtx->spillConfig(),
           // Finishes the writers of the buckets of a primary-key table in one
           // call, as Hive does without a time slice limit.
           /*sortWriterFinishTimeSliceLimitMs=*/
           std::numeric_limits<uint64_t>::max()),
       insertTableHandle_(std::move(insertTableHandle)),
       paimonConfig_(std::move(paimonConfig)),
+      fileHandleFactory_(fileHandleFactory),
+      ioExecutor_(ioExecutor),
+      compactionTableHandle_(makeCompactionTableHandle(
+          *insertTableHandle_,
+          *paimonConfig_,
+          *connectorQueryCtx,
+          connectorId)),
       partitionComputer_(makePartitionComputer(
           *insertTableHandle_,
           insertTableHandle_->writeOptions().partitionDefaultName)),
@@ -1039,17 +1112,21 @@ PaimonDataSink::PaimonDataSink(
           PaimonSpecialFields::preorderFieldIds(
               *fileType_,
               dataFileFieldIds(*insertTableHandle_))),
-      parquetTimestampUnit_(parquetTimestampUnit(*insertTableHandle_)),
-      charColumns_(charColumns(*insertTableHandle_)) {
+      parquetTimestampUnit_(parquetTimestampUnit(*insertTableHandle_)) {
   VELOX_USER_CHECK(
       !isCommitRequired(),
       "Paimon writes do not support the commit strategy: {}",
       CommitStrategyName::toName(commitStrategy_));
+  const auto expectedInputType = writeInputType(*insertTableHandle_);
   VELOX_USER_CHECK(
-      *inputType_ == *insertTableHandle_->rowType(),
-      "Paimon write input must have the columns of the table: {} vs. {}",
+      *inputType_ == *expectedInputType,
+      "Paimon write input must have the columns of the table and then the "
+      "row kind column, if any: {} vs. {}",
       inputType_->toString(),
-      insertTableHandle_->rowType()->toString());
+      expectedInputType->toString());
+  if (compactionTableHandle_ != nullptr) {
+    VELOX_CHECK_NOT_NULL(fileHandleFactory_);
+  }
   if (storageFormat_ == dwio::common::FileFormat::NIMBLE) {
     const auto& rowType = *insertTableHandle_->rowType();
     for (column_index_t i = 0; i < rowType.size(); ++i) {
@@ -1061,86 +1138,64 @@ PaimonDataSink::PaimonDataSink(
       }
     }
   }
-  // The writer of a bucket of a primary-key table sorts its rows by key.
-  sortWrite_ = insertTableHandle_->writeOptions().primaryKey.has_value();
+  // PaimonMergeTreeWriter, the writer of a bucket of a primary-key table,
+  // sorts its rows by key.
+  sortWrite_ = insertTableHandle_->writeOptions().primaryKeyOptions.has_value();
 }
 
-void PaimonDataSink::appendData(RowVectorPtr input) {
-  if (charColumns_.empty()) {
-    hive::FileDataSink::appendData(std::move(input));
-    return;
+PaimonCommitMessage::DataFile PaimonDataSink::makeDataFile(
+    const std::string& fileName,
+    uint64_t fileSize,
+    const FileMeta& fileMeta) const {
+  static const auto kEmptyRow =
+      PaimonBinaryRow::serialize(0, PaimonBinaryWriter::row(0).complete());
+  PaimonCommitMessage::DataFile dataFile;
+  dataFile.fileName = fileName;
+  dataFile.fileSize = static_cast<int64_t>(fileSize);
+  dataFile.rowCount = fileMeta.numRows;
+  dataFile.minKey = kEmptyRow;
+  dataFile.maxKey = kEmptyRow;
+  dataFile.keyStats = PaimonCommitMessage::Stats::empty();
+  dataFile.valueStats = fileMeta.valueStats;
+  dataFile.valueStatsCols = fileMeta.valueStatsColumns;
+  dataFile.embeddedIndex = fileMeta.embeddedIndex;
+  dataFile.extraFiles = fileMeta.extraFiles;
+  dataFile.schemaId = insertTableHandle_->schemaId();
+  dataFile.level = 0;
+  dataFile.creationTimeMs = localTimeNowMs();
+  dataFile.deleteRowCount = 0;
+  dataFile.fileSource = PaimonDataFile::Source::kAppend;
+  if (const auto& primaryKey = fileMeta.primaryKey) {
+    primaryKey->copyTo(dataFile);
   }
-  auto children = input->children();
-  for (const auto& [channel, length] : charColumns_) {
-    VELOX_CHECK_LT(channel, children.size());
-    children[channel] =
-        padPaimonChars(children[channel], length, input->pool());
-  }
-  hive::FileDataSink::appendData(
-      std::make_shared<RowVector>(
-          input->pool(),
-          input->type(),
-          input->nulls(),
-          input->size(),
-          std::move(children)));
+  return dataFile;
 }
 
 std::vector<std::string> PaimonDataSink::commitMessage() const {
   const auto& writeOptions = insertTableHandle_->writeOptions();
   const auto numPartitionKeys =
       static_cast<int32_t>(insertTableHandle_->partitionKeys().size());
-  const auto emptyRow =
-      PaimonBinaryRow::serialize(0, PaimonBinaryWriter::row(0).complete());
-  const auto creationTimeMs = localTimeNowMs();
   const auto version = commitMessageVersion();
   std::vector<std::string> messages;
   for (size_t i = 0; i < writerInfo_.size(); ++i) {
-    const auto& files = writerInfo_[i]->writtenFiles;
-    if (files.empty()) {
+    const auto& bucketWriter = bucketWriters_.at(i);
+    const auto& recordWriter =
+        *checkedPointerCast<const PaimonRecordWriter>(writers_[i].get());
+    PaimonCommitMessage message;
+    message.dataIncrement.newFiles = recordWriter.dataFiles();
+    message.compactIncrement = recordWriter.compactIncrement();
+    // A writer writes no data files if the table drops all its rows, but may
+    // still compact the files of its bucket, which removes files.
+    if (message.dataIncrement.newFiles.empty() &&
+        message.compactIncrement.filesToRemove.empty()) {
       continue;
     }
-    const auto& writer = bucketWriters_.at(i);
-    PaimonCommitMessage message;
     message.partition =
-        PaimonBinaryRow::serialize(numPartitionKeys, writer.partition);
-    message.bucket = writer.bucket;
+        PaimonBinaryRow::serialize(numPartitionKeys, bucketWriter.partition);
+    message.bucket = bucketWriter.bucket;
     // A bucket of restored files that the table had with another number of
     // buckets fails in ensureWriter().
     message.totalBuckets = writeOptions.numBuckets;
-    // The writer closed each file that it wrote.
-    VELOX_CHECK_EQ(writer.fileMetas.size(), files.size());
-    auto sequenceNumber = writer.firstSequenceNumber;
-    for (size_t j = 0; j < files.size(); ++j) {
-      const auto& file = files[j];
-      // Each data file of a data-evolution table numbers its rows from 0.
-      if (writeOptions.dataEvolution) {
-        sequenceNumber = 0;
-      }
-      const auto numRows = static_cast<int64_t>(file.numRows);
-      PaimonCommitMessage::DataFile dataFile;
-      dataFile.fileName = file.targetFileName;
-      dataFile.fileSize = static_cast<int64_t>(file.fileSize);
-      dataFile.rowCount = numRows;
-      dataFile.minKey = emptyRow;
-      dataFile.maxKey = emptyRow;
-      dataFile.keyStats = PaimonCommitMessage::Stats::empty();
-      dataFile.valueStats = writer.fileMetas[j].valueStats;
-      dataFile.valueStatsCols = writer.fileMetas[j].valueStatsColumns;
-      dataFile.embeddedIndex = writer.fileMetas[j].embeddedIndex;
-      dataFile.extraFiles = writer.fileMetas[j].extraFiles;
-      dataFile.minSequenceNumber = sequenceNumber;
-      dataFile.maxSequenceNumber = sequenceNumber + numRows - 1;
-      dataFile.schemaId = insertTableHandle_->schemaId();
-      dataFile.level = 0;
-      dataFile.creationTimeMs = creationTimeMs;
-      dataFile.deleteRowCount = 0;
-      dataFile.fileSource = PaimonDataFile::Source::kAppend;
-      if (const auto& primaryKey = writer.fileMetas[j].primaryKey) {
-        primaryKey->copyTo(dataFile);
-      }
-      message.dataIncrement.newFiles.emplace_back(std::move(dataFile));
-      sequenceNumber += numRows;
-    }
     messages.emplace_back(version + message.serialize());
   }
   return messages;
@@ -1171,7 +1226,7 @@ uint32_t PaimonDataSink::ensureWriter(const hive::WriterId& id) {
   writer.bucket = static_cast<int32_t>(id.bucketId.value_or(0));
   writer.uuid = boost::uuids::to_string(boost::uuids::random_generator()());
   if (insertTableHandle_->writeOptions().restoreBuckets) {
-    const auto restored =
+    auto restored =
         insertTableHandle_->restore()->restore(writer.partition, writer.bucket);
     if (restored.totalBuckets.has_value()) {
       checkRestoredBuckets(id, restored.totalBuckets.value());
@@ -1181,6 +1236,20 @@ uint32_t PaimonDataSink::ensureWriter(const hive::WriterId& id) {
         -1,
         "Paimon write restore must return a sequence number of -1 or more");
     writer.firstSequenceNumber = restored.maxSequenceNumber + 1;
+    // An overwrite replaces the existing files of the bucket, which writes to
+    // an append-only table without 'bucket-append-ordered' restore for their
+    // sequence numbers only.
+    if (compactionTableHandle_ != nullptr && !insertTableHandle_->overwrite()) {
+      // A compaction that misses existing files could overlap them in their
+      // level, or drop the deletes of their rows, and the compactions of an
+      // append-only table would never pick them.
+      VELOX_USER_CHECK(
+          restored.maxSequenceNumber < 0 || !restored.dataFiles.empty(),
+          "Paimon write restore must return the data files of a bucket that "
+          "has files when writes compact: max sequence number {}",
+          restored.maxSequenceNumber);
+      writer.existingFiles = std::move(restored.dataFiles);
+    }
   }
   bucketWriters_.emplace_back(std::move(writer));
   return appendWriter(id);
@@ -1230,23 +1299,66 @@ std::unique_ptr<dwio::common::Writer> PaimonDataSink::createWriterForIndex(
   VELOX_CHECK_LT(writerIndex, writerInfo_.size());
   VELOX_CHECK_LT(writerIndex, ioStats_.size());
   VELOX_CHECK_LT(writerIndex, bucketWriters_.size());
-  if (!insertTableHandle_->writeOptions().primaryKey.has_value()) {
-    return createDataFileWriter(writerIndex);
-  }
+  const auto firstSequenceNumber =
+      bucketWriters_[writerIndex].firstSequenceNumber;
+  auto createDataFileWriterFn =
+      [this, writerIndex](PaimonRecordWriter::DataFileCallback onClose) {
+        return createDataFileWriter(writerIndex, std::move(onClose));
+      };
+  auto getDataFileBytesFn = [this, writerIndex]() {
+    return getCurrentFileBytes(writerIndex);
+  };
   const auto& info = *writerInfo_[writerIndex];
+  std::optional<compact::InlineCompactor::Options> compactionOptions;
+  if (compactionTableHandle_ != nullptr) {
+    compactionOptions = compact::InlineCompactor::Options{
+        .tableHandle = compactionTableHandle_,
+        .existingFiles = std::move(bucketWriters_[writerIndex].existingFiles),
+        .bucketDirectory = info.writerParameters.targetDirectory(),
+        .connectorQueryCtx = connectorQueryCtx_,
+        .fileConfig = paimonConfig_,
+        .fileHandleFactory = fileHandleFactory_,
+        .executor = ioExecutor_,
+    };
+  }
+  if (!insertTableHandle_->writeOptions().primaryKeyOptions.has_value()) {
+    return std::make_unique<PaimonAppendOnlyWriter>(
+        insertTableHandle_,
+        firstSequenceNumber,
+        std::move(createDataFileWriterFn),
+        std::move(getDataFileBytesFn),
+        std::move(compactionOptions));
+  }
   return std::make_unique<PaimonMergeTreeWriter>(
       insertTableHandle_,
-      bucketWriters_[writerIndex].firstSequenceNumber,
+      firstSequenceNumber,
       info.sortPool.get(),
       info.sinkPool.get(),
       info.nonReclaimableSectionHolder.get(),
       connectorQueryCtx_->prefixSortConfig(),
-      [this, writerIndex]() { return createDataFileWriter(writerIndex); },
-      [this, writerIndex]() { return getCurrentFileBytes(writerIndex); });
+      spillConfig_,
+      std::move(createDataFileWriterFn),
+      std::move(getDataFileBytesFn),
+      info.spillStats.get(),
+      std::move(compactionOptions));
+}
+
+void PaimonDataSink::setMemoryReclaimers(
+    hive::WriterInfo* writerInfo,
+    io::IoStatistics* /*ioStats*/) {
+  // sortWrite() is true for primary-key tables, whose PaimonMergeTreeWriter
+  // buffers rows in the sort pool and sets the reclaimer of that pool. The
+  // writers of append-only tables buffer no rows to give back.
+  if (!sortWrite() ||
+      connectorQueryCtx_->connectorMemoryPool()->reclaimer() == nullptr) {
+    return;
+  }
+  writerInfo->writerPool->setReclaimer(exec::MemoryReclaimer::create());
 }
 
 std::unique_ptr<dwio::common::Writer> PaimonDataSink::createDataFileWriter(
-    size_t writerIndex) {
+    size_t writerIndex,
+    PaimonRecordWriter::DataFileCallback onClose) {
   auto& info = writerInfo_[writerIndex];
   const auto fileName = dataFileName(
       insertTableHandle_->writeOptions(),
@@ -1279,25 +1391,31 @@ std::unique_ptr<dwio::common::Writer> PaimonDataSink::createDataFileWriter(
       *insertTableHandle_,
       storageFormat_,
       info->sinkPool.get(),
-      [this, writerIndex, fileName](FileMeta meta) {
-        if (meta.embeddedIndex.has_value() &&
-            static_cast<int64_t>(meta.embeddedIndex->size()) >
+      [this, writerIndex, fileName, onClose = std::move(onClose)](
+          FileMeta fileMeta) {
+        if (fileMeta.embeddedIndex.has_value() &&
+            static_cast<int64_t>(fileMeta.embeddedIndex->size()) >
                 insertTableHandle_->writeOptions()
                     .fileIndexInManifestThreshold) {
-          meta.extraFiles.emplace_back(
-              writeIndexFile(writerIndex, fileName, *meta.embeddedIndex));
-          meta.embeddedIndex.reset();
+          fileMeta.extraFiles.emplace_back(
+              writeIndexFile(writerIndex, fileName, *fileMeta.embeddedIndex));
+          fileMeta.embeddedIndex.reset();
         }
-        // The writer of a bucket of a primary-key table rolls its data files
-        // over itself, and writes fewer rows than it takes when keys merge.
-        if (meta.primaryKey.has_value()) {
-          auto& writerInfo = *writerInfo_[writerIndex];
-          writerInfo.currentFileWrittenRows =
-              static_cast<uint64_t>(meta.primaryKey->numRows);
-          finalizeWriterFile(writerIndex);
-          ++writerInfo.fileSequenceNumber;
-        }
-        bucketWriters_[writerIndex].fileMetas.emplace_back(std::move(meta));
+        // The size of the file is known once its writer closed it. The base
+        // class finalizes the file again after this, which does nothing.
+        auto& writerInfo = *writerInfo_[writerIndex];
+        // The writer of a bucket of a primary-key table writes fewer rows than
+        // it takes when keys merge.
+        writerInfo.currentFileWrittenRows =
+            static_cast<uint64_t>(fileMeta.numRows);
+        const auto numFiles = writerInfo.writtenFiles.size();
+        finalizeWriterFile(writerIndex);
+        VELOX_CHECK_EQ(writerInfo.writtenFiles.size(), numFiles + 1);
+        // The PaimonRecordWriter of the bucket rolls its files over itself, so
+        // rotateWriter() does not advance the number that names the next file.
+        ++writerInfo.fileSequenceNumber;
+        onClose(makeDataFile(
+            fileName, writerInfo.writtenFiles.back().fileSize, fileMeta));
       });
 }
 
@@ -1344,9 +1462,9 @@ PaimonDataSink::createWriterOptions(size_t writerIndex) const {
   options->schema = fileType_;
   options->memoryPool = info.writerPool.get();
   options->nonReclaimableSection = info.nonReclaimableSectionHolder.get();
-  // Paimon writers give no memory back to the arbitrator yet, so their pools
-  // have no memory reclaimers, and a child of a pool may only have one if the
-  // pool does.
+  // The writers of data files give no memory back to the arbitrator yet, so
+  // they take no memory reclaimers. A child of a pool may only have one if the
+  // pool does, and the writer pools of append-only tables have none.
   options->memoryReclaimerFactory =
       []() -> std::unique_ptr<memory::MemoryReclaimer> { return nullptr; };
   // Paimon TIMESTAMP columns hold date-times without a time zone, which data
@@ -1416,14 +1534,14 @@ hive::WriterParameters PaimonDataSink::getWriterParameters(
       hive::WriterParameters::UpdateMode::kAppend,
       partition,
       // The name of the first file of the writer: file 0. A writer numbers
-      // its files from 0, and createWriterForIndex() names each one, also
-      // those after a rotation, by its file sequence number.
+      // its files from 0, and createDataFileWriter() names each one by its
+      // file sequence number.
       dataFileName(writeOptions, bucketWriters_.back().uuid, /*count=*/0),
       directory.string());
 }
 
 bool PaimonDataSink::canRotate() const {
-  return !insertTableHandle_->writeOptions().primaryKey.has_value();
+  return false;
 }
 
 } // namespace facebook::velox::connector::paimon

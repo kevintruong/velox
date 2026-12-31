@@ -241,10 +241,12 @@ add_executable(
   FunctionSignatureBuilderTest.cpp
   GroupedExecutionTest.cpp
   Main.cpp
+  OperatorStatsTest.cpp
   OperatorUtilsTest.cpp
   OutputTransportTest.cpp
   PlanBuilderTest.cpp
   PrestoQueryRunnerTest.cpp
+  PushdownFiltersTest.cpp
   QueryAssertionsTest.cpp
   TaskTest.cpp
   TreeOfLosersTest.cpp

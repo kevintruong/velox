@@ -214,6 +214,22 @@ Generic Configuration
        row against the filter, so the filter should fit in the L3 cache
        with room to spare. Half the L3 size works well, for example
        16 MB on hosts with a 32 MB L3.
+   * - scan_adaptive_bloom_filter_min_rows
+     - integer
+     - 0
+     - Experimental minimum number of rows tested per file split before
+       deciding whether to bypass an eligible native join Bloom filter.
+       Zero disables adaptive bypass.
+   * - scan_adaptive_bloom_filter_pass_percent
+     - integer
+     - 0
+     - Experimental pass percentage at or above which a scan bypasses an
+       eligible native join Bloom filter for the rest of the split.
+       Set both sampling settings and
+       ``hash_probe_bloom_filter_pushdown_max_size`` to nonzero values.
+       Valid enabled percentages are 1 through 100. Preloaded splits use a fresh
+       sample. Row-group pruning and required predicates
+       continue to apply.
    * - bypass_hash_probe_bloom_filter_min_rows
      - integer
      - 0
@@ -285,8 +301,8 @@ Generic Configuration
      - Byte length of the string prefix stored in the prefix-sort buffer. This doesn't include the null byte.
    * - prefixsort_packed_prefix_enabled
      - boolean
-     - false
-     - Rollout switch enabling variable-length KeyEncoder prefix packing instead of fixed-width per-key slots in prefix-sort. When enabled, keys following a string key also normalize and string keys are bounded only by ``prefixsort_normalized_key_max_bytes`` (``prefixsort_max_string_prefix_length`` does not apply when column length stats are available).
+     - true
+     - Enables variable-length KeyEncoder prefix packing instead of fixed-width per-key slots in prefix-sort. When enabled, keys following a string key also normalize and string keys are bounded only by ``prefixsort_normalized_key_max_bytes`` (``prefixsort_max_string_prefix_length`` does not apply when column length stats are available).
    * - shuffle_compression_codec
      - string
      - none
@@ -1754,6 +1770,18 @@ Note: These configurations are experimental and subject to change.
          an unsupported type or filter, still runs.
        * Query config true, catalog false: the query runs on the GPU but reads
          that catalog's tables on the CPU.
+   * - velox.cudf.gpu_batch_size_rows
+     - integer
+     - 100000
+     - Per-query target for the number of rows buffered by ``CudfFromVelox``
+       before it transfers them to the GPU. Must be positive.
+   * - velox.cudf.gpu_batch_size_bytes
+     - integer
+     - 0
+     - Per-query target for the estimated flat size in bytes of host batches
+       buffered by ``CudfFromVelox``. The operator transfers whole input batches
+       when either this target or ``velox.cudf.gpu_batch_size_rows`` is reached.
+       A single input batch may exceed the target. Zero disables the byte target.
    * - cudf.memory_resource
      - string
      - async

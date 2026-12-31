@@ -33,6 +33,10 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
     fmt::fmt
   )
 
+  add_executable(velox_paimon_type_test PaimonTypeTest.cpp)
+  add_test(velox_paimon_type_test velox_paimon_type_test)
+  target_link_libraries(velox_paimon_type_test velox_paimon_type GTest::gtest GTest::gtest_main)
+
   add_executable(velox_paimon_insert_table_handle_test PaimonInsertTableHandleTest.cpp)
   add_test(velox_paimon_insert_table_handle_test velox_paimon_insert_table_handle_test)
   target_link_libraries(
@@ -89,6 +93,26 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
     GTest::gmock
   )
 
+  add_executable(velox_paimon_cast_test PaimonCastTest.cpp)
+  add_test(velox_paimon_cast_test velox_paimon_cast_test)
+  target_link_libraries(
+    velox_paimon_cast_test
+    velox_paimon_connector
+    velox_vector_test_lib
+    GTest::gtest
+    GTest::gtest_main
+  )
+
+  add_executable(velox_paimon_columns_caster_test PaimonColumnsCasterTest.cpp)
+  add_test(velox_paimon_columns_caster_test velox_paimon_columns_caster_test)
+  target_link_libraries(
+    velox_paimon_columns_caster_test
+    velox_paimon_connector
+    velox_vector_test_lib
+    GTest::gtest
+    GTest::gtest_main
+  )
+
   add_executable(
     velox_paimon_merge_function_test
     AggregatorErrorsTest.cpp
@@ -118,6 +142,38 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
     velox_hive_connector
     velox_hive_iceberg_splitreader
     velox_exec_test_lib
+    GTest::gtest
+    GTest::gtest_main
+    GTest::gmock
+  )
+
+  add_library(velox_paimon_merge_reader_test_base PaimonMergeReaderTestBase.cpp)
+  velox_add_test_headers(velox_paimon_merge_reader_test_base PaimonMergeReaderTestBase.h)
+  target_link_libraries(
+    velox_paimon_merge_reader_test_base
+    velox_paimon_binary_row
+    velox_paimon_connector
+    velox_dwio_dwrf_writer
+    velox_exec_test_lib
+  )
+
+  add_executable(velox_paimon_append_only_writer_test PaimonAppendOnlyWriterTest.cpp)
+  add_test(velox_paimon_append_only_writer_test velox_paimon_append_only_writer_test)
+  target_link_libraries(
+    velox_paimon_append_only_writer_test
+    velox_paimon_merge_reader_test_base
+    velox_test_util
+    GTest::gtest
+    GTest::gtest_main
+    GTest::gmock
+  )
+
+  add_executable(velox_paimon_field_merge_split_reader_test PaimonFieldMergeSplitReaderTest.cpp)
+  add_test(velox_paimon_field_merge_split_reader_test velox_paimon_field_merge_split_reader_test)
+  target_link_libraries(
+    velox_paimon_field_merge_split_reader_test
+    velox_paimon_merge_reader_test_base
+    velox_paimon_column_handle
     GTest::gtest
     GTest::gtest_main
     GTest::gmock
@@ -162,7 +218,12 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
         PRIVATE NIMBLE_ENABLE_EXPERIMENTAL_ENCODINGS
       )
     endif()
-    target_link_libraries(velox_paimon_connector_test nimble_writer nimble_velox_selective)
+    target_link_libraries(
+      velox_paimon_connector_test
+      nimble_writer
+      nimble_velox_reader_factory
+      nimble_velox_selective
+    )
   endif()
 
   # The golden tables are Nimble files.
@@ -331,6 +392,18 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
     fmt::fmt
   )
 
+  add_executable(velox_paimon_data_file_test PaimonDataFileTest.cpp)
+  add_test(velox_paimon_data_file_test velox_paimon_data_file_test)
+  target_link_libraries(
+    velox_paimon_data_file_test
+    velox_paimon_data_file
+    velox_file
+    velox_test_util
+    GTest::gtest
+    GTest::gtest_main
+    GTest::gmock
+  )
+
   add_executable(velox_paimon_commit_message_test PaimonCommitMessageTest.cpp)
   add_test(
     NAME velox_paimon_commit_message_test
@@ -383,21 +456,6 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
     GTest::gtest
     GTest::gtest_main
     GTest::gmock
-  )
-
-  add_executable(velox_paimon_chars_test PaimonCharsTest.cpp)
-  add_test(
-    NAME velox_paimon_chars_test
-    COMMAND velox_paimon_chars_test
-    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
-  )
-
-  target_link_libraries(
-    velox_paimon_chars_test
-    velox_paimon_chars
-    velox_vector_test_lib
-    GTest::gtest
-    GTest::gtest_main
   )
 
   add_executable(velox_paimon_bucket_function_test PaimonBucketFunctionTest.cpp)

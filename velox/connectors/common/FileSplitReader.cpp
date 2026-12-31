@@ -16,8 +16,11 @@
 
 #include "velox/connectors/common/FileSplitReader.h"
 
+#include <typeinfo>
+
 #include <fmt/format.h>
 #include <folly/Conv.h>
+#include <algorithm>
 
 #include "velox/common/caching/CacheTTLController.h"
 #include "velox/connectors/common/BufferedInputBuilder.h"
@@ -79,6 +82,10 @@ std::unique_ptr<FileSplitReader> FileSplitReader::create(
       ioExecutor,
       scanSpec,
       subfieldFiltersForValidation));
+}
+
+bool FileSplitReader::supportsAdvisoryBloomFilter() const {
+  return typeid(*this) == typeid(FileSplitReader);
 }
 
 FileSplitReader::FileSplitReader(
@@ -259,6 +266,7 @@ void FileSplitReader::createReader(
     fileHandleCachePtr = fileHandleFactory_->generate(
         fileHandleKey, &fileProperties, ioStats_ ? ioStats_.get() : nullptr);
     VELOX_CHECK_NOT_NULL(fileHandleCachePtr.get());
+    fileSize_ = fileHandleCachePtr->file->size();
   } catch (const VeloxRuntimeError& e) {
     if (e.errorCode() == error_code::kFileNotFound &&
         fileConfig_->ignoreMissingFiles(
@@ -351,7 +359,8 @@ bool FileSplitReader::testPartitionAndConstantFilters(
         partitionKeyHandles,
     bool asLocalTime) {
   for (const auto& child : scanSpec.children()) {
-    if (child->filter() == nullptr) {
+    const auto* filter = child->filterForMetadata();
+    if (!filter) {
       continue;
     }
     const auto& name = child->fieldName();
@@ -372,7 +381,7 @@ bool FileSplitReader::testPartitionAndConstantFilters(
               handleIt->second->dataType(),
               partitionIt->second.value(),
               handleIt->second->isPartitionDateValueDaysSinceEpoch(),
-              child->filter(),
+              filter,
               asLocalTime)) {
         return false;
       }
@@ -386,14 +395,14 @@ bool FileSplitReader::testPartitionAndConstantFilters(
     if (child->isConstant()) {
       auto constantVec = child->constantValue();
       if (!constantVec->isNullAt(0)) {
-        if (!testFilterOnConstantVector(child->filter(), constantVec)) {
+        if (!testFilterOnConstantVector(filter, constantVec)) {
           return false;
         }
         filterMatchedConstant = true;
       }
     }
-    if (!filterMatchedConstant && child->filter()->isDeterministic() &&
-        !child->filter()->testNull()) {
+    if (!filterMatchedConstant && filter->isDeterministic() &&
+        !filter->testNull()) {
       return false;
     }
   }
@@ -415,7 +424,11 @@ bool FileSplitReader::filterOnStats(
   VLOG(1) << "Skipping " << fileSplit_->filePath
           << " based on partition values, constants or file statistics";
   ++runtimeStats.skippedSplits;
-  runtimeStats.skippedSplitBytes += fileSplit_->length;
+  // A split may have a length past the end of its file, which means to read to
+  // the end, so count only its bytes in the file.
+  const auto start = std::min(fileSplit_->start, fileSize_);
+  runtimeStats.skippedSplitBytes +=
+      std::min(fileSplit_->length, fileSize_ - start);
   return false;
 }
 
