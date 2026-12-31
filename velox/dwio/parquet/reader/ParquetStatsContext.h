@@ -22,22 +22,12 @@
 
 namespace facebook::velox::parquet {
 
-struct AdvisoryBloomRowGroupStats {
-  const common::ScanSpec* field;
-  int64_t tested{0};
-  int64_t pruned{0};
-};
-
 struct ParquetStatsContext : dwio::common::StatsContext {
  public:
   ParquetStatsContext() = default;
 
-  ParquetStatsContext(
-      const std::optional<SemanticVersion>& version,
-      AdvisoryBloomRowGroupStats* advisoryBloomStats = nullptr)
-      : advisoryBloomStats(advisoryBloomStats), parquetVersion(version) {}
-
-  AdvisoryBloomRowGroupStats* advisoryBloomStats{nullptr};
+  ParquetStatsContext(const std::optional<SemanticVersion>& version)
+      : parquetVersion(version) {}
 
   bool shouldIgnoreStatistics(thrift::Type type) const {
     if (!parquetVersion.has_value()) {

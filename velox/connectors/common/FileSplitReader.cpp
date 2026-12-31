@@ -83,14 +83,6 @@ std::unique_ptr<FileSplitReader> FileSplitReader::create(
       subfieldFiltersForValidation));
 }
 
-void FileSplitReader::setAdvisoryBloomFilter(
-    const dwio::common::AdvisoryBloomFilterOptions& filter) {
-  if (fileSplit_->fileFormat == dwio::common::FileFormat::PARQUET &&
-      supportsAdvisoryBloomFilter()) {
-    baseRowReaderOpts_.setAdvisoryBloomFilter(filter);
-  }
-}
-
 bool FileSplitReader::supportsAdvisoryBloomFilter() const {
   return typeid(*this) == typeid(FileSplitReader);
 }

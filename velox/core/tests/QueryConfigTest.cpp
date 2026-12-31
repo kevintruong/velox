@@ -60,17 +60,17 @@ TEST_F(QueryConfigTest, invalidConfig) {
       "session 'session_timezone' set with invalid value 'invalid'");
 }
 
-TEST_F(QueryConfigTest, parquetAdaptiveBloomFilterConfig) {
+TEST_F(QueryConfigTest, scanAdaptiveBloomFilterConfig) {
   const auto makeConfig = [](const char* key, const char* value) {
     return QueryConfig{{{key, value}}};
   };
 
-  constexpr auto* kMinRows = QueryConfig::kParquetAdaptiveBloomFilterMinRows;
+  constexpr auto* kMinRows = QueryConfig::kScanAdaptiveBloomFilterMinRows;
   constexpr auto* kPassPercent =
-      QueryConfig::kParquetAdaptiveBloomFilterPassPercent;
+      QueryConfig::kScanAdaptiveBloomFilterPassPercent;
   const QueryConfig defaults{{}};
-  EXPECT_EQ(defaults.parquetAdaptiveBloomFilterMinRows(), 0);
-  EXPECT_EQ(defaults.parquetAdaptiveBloomFilterPassPercent(), 0);
+  EXPECT_EQ(defaults.scanAdaptiveBloomFilterMinRows(), 0);
+  EXPECT_EQ(defaults.scanAdaptiveBloomFilterPassPercent(), 0);
   VELOX_ASSERT_USER_THROW(
       makeConfig(kMinRows, "-1"),
       "Session property must be a non-negative integer");
@@ -84,9 +84,9 @@ TEST_F(QueryConfigTest, parquetAdaptiveBloomFilterConfig) {
   const auto maximum = std::to_string(std::numeric_limits<uint64_t>::max());
   const QueryConfig enabled{{{kMinRows, maximum}, {kPassPercent, "100"}}};
   EXPECT_EQ(
-      enabled.parquetAdaptiveBloomFilterMinRows(),
+      enabled.scanAdaptiveBloomFilterMinRows(),
       std::numeric_limits<uint64_t>::max());
-  EXPECT_EQ(enabled.parquetAdaptiveBloomFilterPassPercent(), 100);
+  EXPECT_EQ(enabled.scanAdaptiveBloomFilterPassPercent(), 100);
 }
 
 TEST_F(QueryConfigTest, outOfRangeConfig) {

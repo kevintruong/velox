@@ -113,9 +113,9 @@ TableScan::TableScan(
       maxSplitPreloadPerDriver_(
           driverCtx_->queryConfig().maxSplitPreloadPerDriver()),
       adaptiveBloomFilterMinRows_(
-          driverCtx_->queryConfig().parquetAdaptiveBloomFilterMinRows()),
+          driverCtx_->queryConfig().scanAdaptiveBloomFilterMinRows()),
       adaptiveBloomFilterPassPercent_(
-          driverCtx_->queryConfig().parquetAdaptiveBloomFilterPassPercent()),
+          driverCtx_->queryConfig().scanAdaptiveBloomFilterPassPercent()),
       maxReadBatchSize_(driverCtx_->queryConfig().maxOutputBatchRows()),
       connectorPool_(driverCtx_->task->addConnectorPoolLocked(
           planNodeId(),
@@ -382,7 +382,6 @@ bool TableScan::getSplit() {
       connectorSplit->connectorId,
       "Got splits with different connector IDs");
 
-  preloadedSplit_ = connectorSplit->dataSource != nullptr;
   if (dataSource_ == nullptr) {
     connectorQueryCtx_ = operatorCtx_->createConnectorQueryCtx(
         connectorSplit->connectorId, planNodeId(), connectorPool_);
@@ -413,7 +412,7 @@ bool TableScan::getSplit() {
        },
        &debugString_});
 
-  if (preloadedSplit_) {
+  if (connectorSplit->dataSource != nullptr) {
     ++numPreloadedSplits_;
     // The AsyncSource returns a unique_ptr to a shared_ptr. The unique_ptr
     // will be nullptr if there was a cancellation.
@@ -573,7 +572,6 @@ void TableScan::installDynamicFilters(
   }
   dynamicFilterCursor_.forEachChanged(
       filters,
-      !preloadedSplit_,
       [&](column_index_t channel,
           const common::FilterPtr& filter,
           bool advisory) {

@@ -369,27 +369,21 @@ struct PushdownFilters {
   class Cursor {
    public:
     template <typename Install>
-    void forEachChanged(
-        const PushdownFilters& filters,
-        bool allowAdvisory,
-        Install&& install) {
-      const bool modeChanged = allowAdvisory != allowAdvisory_;
-      if (version_ == filters.version && !modeChanged) {
+    void forEachChanged(const PushdownFilters& filters, Install&& install) {
+      if (version_ == filters.version) {
         return;
       }
       for (const auto channel : filters.dynamicFilteredColumns) {
         const auto& binding = filters.binding(channel);
-        if (binding.version > version_ || (binding.advisory && modeChanged)) {
-          install(channel, binding.filter, allowAdvisory && binding.advisory);
+        if (binding.version > version_) {
+          install(channel, binding.filter, binding.advisory);
         }
       }
       version_ = filters.version;
-      allowAdvisory_ = allowAdvisory;
     }
 
    private:
     uint64_t version_{0};
-    bool allowAdvisory_{false};
   };
 
   void mergeFilter(

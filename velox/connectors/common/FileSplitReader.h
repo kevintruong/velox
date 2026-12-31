@@ -174,9 +174,8 @@ class FileSplitReader {
       std::shared_ptr<random::RandomSkipTracker> randomSkip,
       const folly::F14FastSet<std::string>& remainingFilterColumns);
 
-  /// Installs a binding for a regular Parquet split, before prepareSplit().
-  void setAdvisoryBloomFilter(
-      const dwio::common::AdvisoryBloomFilterOptions& filter);
+  /// Only plain file scans without row mutations can bypass advisory filters.
+  virtual bool supportsAdvisoryBloomFilter() const;
 
   /// This function is used by different table formats like Iceberg and Hudi to
   /// do additional preparations before reading the split, e.g. Open delete
@@ -302,8 +301,6 @@ class FileSplitReader {
       common::ScanSpec* spec,
       const std::string& partitionKey,
       const std::optional<std::string>& value) const;
-
-  virtual bool supportsAdvisoryBloomFilter() const;
 
   // Returns whether setPartitionValue() reads TIMESTAMP partition values as
   // local time in the session time zone. The base implementation follows

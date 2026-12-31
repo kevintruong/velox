@@ -141,7 +141,6 @@ class TableScan : public SourceOperator {
   bool needNewSplit_ = true;
   std::shared_ptr<connector::ConnectorQueryCtx> connectorQueryCtx_;
   std::unique_ptr<connector::DataSource> dataSource_;
-  bool preloadedSplit_{false};
 
   PushdownFilters::Cursor dynamicFilterCursor_;
 

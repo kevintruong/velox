@@ -30,8 +30,6 @@ class BufferedInput;
 
 namespace facebook::velox::parquet {
 
-struct AdvisoryBloomRowGroupStats;
-
 class ParquetParams : public dwio::common::FormatParams {
  public:
   ParquetParams(
@@ -228,10 +226,7 @@ class ParquetData : public dwio::common::FormatData {
  private:
   /// True if 'filter' may have hits for the column of 'this' according to the
   /// stats in 'rowGroup'.
-  bool rowGroupMatches(
-      uint32_t rowGroupId,
-      const common::Filter* filter,
-      AdvisoryBloomRowGroupStats* advisoryBloomStats = nullptr);
+  bool rowGroupMatches(uint32_t rowGroupId, const common::Filter* filter);
 
  protected:
   memory::MemoryPool& pool_;

@@ -155,18 +155,18 @@ HashProbe::HashProbe(
       joinBridge_(operatorCtx_->task()->getHashJoinBridgeLocked(
           operatorCtx_->driverCtx()->splitGroupId,
           planNodeId())),
+      bypassBloomFilterMinRows_{
+          driverCtx->queryConfig().bypassHashProbeBloomFilterMinRows()},
+      bypassBloomFilterMinPct_{
+          driverCtx->queryConfig().bypassHashProbeBloomFilterMinPct()},
+      bypassBloomFilter_{
+          bypassBloomFilterMinRows_ <= 0 || bypassBloomFilterMinPct_ <= 0},
       filterResult_(1),
       outputTableRowsCapacity_(outputBatchSize_) {
   VELOX_CHECK_NOT_NULL(joinBridge_);
-  const auto& config = driverCtx->queryConfig();
-  const auto minRows = config.bypassHashProbeBloomFilterMinRows();
-  const auto minPct = config.bypassHashProbeBloomFilterMinPct();
-  VELOX_USER_CHECK_GE(minRows, 0);
-  VELOX_USER_CHECK_GE(minPct, 0);
-  VELOX_USER_CHECK_LE(minPct, 100);
-  if (minRows > 0 && minPct > 0) {
-    bloomFilterPolicy_.emplace(minRows, minPct);
-  }
+  VELOX_USER_CHECK_GE(bypassBloomFilterMinRows_, 0);
+  VELOX_USER_CHECK_GE(bypassBloomFilterMinPct_, 0);
+  VELOX_USER_CHECK_LE(bypassBloomFilterMinPct_, 100);
 }
 
 void HashProbe::initialize() {
@@ -402,8 +402,8 @@ void HashProbe::pushdownDynamicFilters() {
       queryConfig.hashProbeStringDynamicFilterPushdownEnabled();
   common::FilterPtr advisoryFilter;
   if (isInnerJoin(joinType_) && keyChannels_.size() == 1 && !filter_ &&
-      queryConfig.parquetAdaptiveBloomFilterMinRows() > 0 &&
-      queryConfig.parquetAdaptiveBloomFilterPassPercent() > 0) {
+      queryConfig.scanAdaptiveBloomFilterMinRows() > 0 &&
+      queryConfig.scanAdaptiveBloomFilterPassPercent() > 0) {
     const auto& hasher = *table_->hashers().front();
     if (hasher.typeKind() == TypeKind::INTEGER ||
         hasher.typeKind() == TypeKind::BIGINT) {
@@ -473,7 +473,7 @@ void HashProbe::pushdownDynamicFilters() {
 
 void HashProbe::applyBloomFilterForJoinProbe() {
   // TODO: Add Bloom filter support for full joins.
-  if (!bloomFilterPolicy_ || nullAware_ || isSpillInput() ||
+  if (bypassBloomFilter_ || nullAware_ || isSpillInput() ||
       needToSpillInput() ||
       !(isLeftJoin(joinType_) || isLeftSemiProjectJoin(joinType_) ||
         isAntiJoin(joinType_))) {
@@ -488,12 +488,13 @@ void HashProbe::applyBloomFilterForJoinProbe() {
     }
   }
   if (!hasBloomFilter) {
-    bloomFilterPolicy_.reset();
+    bypassBloomFilter_ = true;
     return;
   }
 
   const int64_t numTested = activeRows_.countSelected();
   int64_t numAccepted = numTested;
+  const bool isSampling = bloomFilterSampledRows_ < bypassBloomFilterMinRows_;
   for (auto i = 0; i < hashers_.size(); ++i) {
     const auto& filter = table_->hashers()[i]->getBloomFilter();
     if (!filter) {
@@ -518,12 +519,18 @@ void HashProbe::applyBloomFilterForJoinProbe() {
   }
   activeRows_.updateBounds();
 
-  if (bloomFilterPolicy_->observe(numTested, numAccepted) ==
-      BloomFilterBypassPolicy::Decision::kBypass) {
-    bloomFilterPolicy_.reset();
-    addRuntimeStat(
-        std::string(HashProbeStatNames::kBloomFilterBypassed),
-        RuntimeCounter(1));
+  if (isSampling) {
+    bloomFilterSampledRows_ += numTested;
+    bloomFilterSampleAcceptedRows_ += numAccepted;
+    if (bloomFilterSampledRows_ >= bypassBloomFilterMinRows_) {
+      bypassBloomFilter_ = bloomFilterSampleAcceptedRows_ * 100 >=
+          bloomFilterSampledRows_ * bypassBloomFilterMinPct_;
+      if (bypassBloomFilter_) {
+        addRuntimeStat(
+            std::string(HashProbeStatNames::kBloomFilterBypassed),
+            RuntimeCounter(1));
+      }
+    }
   }
 
   if (numTested > 0) {

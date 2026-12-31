@@ -56,10 +56,6 @@ void ParquetData::filterRowGroups(
         scanSpec.metadataFilterNodeAt(i), std::vector<uint64_t>(nwords));
   }
   const auto* filter = scanSpec.filterForMetadata();
-  auto* advisoryBloomStats = parquetStatsContext->advisoryBloomStats;
-  if (advisoryBloomStats && advisoryBloomStats->field != &scanSpec) {
-    advisoryBloomStats = nullptr;
-  }
   if (filter || scanSpec.numMetadataFilters() > 0) {
     for (auto i = 0; i < fileMetaDataPtr_.numRowGroups(); ++i) {
       // Already excluded by another column or by the caller (e.g. row group
@@ -70,7 +66,7 @@ void ParquetData::filterRowGroups(
       if (bits::isBitSet(result.filterResult.data(), i)) {
         continue;
       }
-      if (filter && !rowGroupMatches(i, filter, advisoryBloomStats)) {
+      if (filter && !rowGroupMatches(i, filter)) {
         bits::setBit(result.filterResult.data(), i);
         continue;
       }
@@ -89,8 +85,7 @@ void ParquetData::filterRowGroups(
 
 bool ParquetData::rowGroupMatches(
     uint32_t rowGroupId,
-    const common::Filter* filter,
-    AdvisoryBloomRowGroupStats* advisoryBloomStats) {
+    const common::Filter* filter) {
   auto column = type_->column();
   auto type = type_->type();
   auto rowGroup = fileMetaDataPtr_.rowGroup(rowGroupId);
@@ -107,13 +102,7 @@ bool ParquetData::rowGroupMatches(
         rowGroup.numRows(),
         type_->convertedType_,
         type_->logicalType_);
-    const bool passes =
-        testFilter(filter, columnStats.get(), rowGroup.numRows(), type);
-    if (advisoryBloomStats && columnStats) {
-      ++advisoryBloomStats->tested;
-      advisoryBloomStats->pruned += !passes;
-    }
-    return passes;
+    return testFilter(filter, columnStats.get(), rowGroup.numRows(), type);
   }
   return true;
 }

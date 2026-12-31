@@ -89,11 +89,10 @@ TEST(PushdownFiltersTest, driversDeliverOnlyChangedDynamicBindings) {
   PushdownFilters::Cursor first;
   PushdownFilters::Cursor peer;
   using Deliveries = std::map<column_index_t, bool>;
-  auto poll = [&](PushdownFilters::Cursor& cursor, bool preloaded = false) {
+  auto poll = [&](PushdownFilters::Cursor& cursor) {
     Deliveries changes;
     cursor.forEachChanged(
         target,
-        !preloaded,
         [&](column_index_t channel,
             const common::FilterPtr& filter,
             bool advisory) {
@@ -117,12 +116,10 @@ TEST(PushdownFiltersTest, driversDeliverOnlyChangedDynamicBindings) {
   EXPECT_EQ(poll(first), (Deliveries{{1, false}}));
   EXPECT_EQ(poll(peer), (Deliveries{{0, true}, {1, false}}));
 
-  // Adopting a preloaded data source requires a fresh ordinary install.
+  // An adopted source receives the same bindings as a new source.
   first = {};
-  EXPECT_EQ(poll(first, true), (Deliveries{{0, false}, {1, false}}));
-  EXPECT_TRUE(poll(first, true).empty());
-  // The next regular split restores advisory delivery even at the same version.
-  EXPECT_EQ(poll(first), (Deliveries{{0, true}}));
+  EXPECT_EQ(poll(first), (Deliveries{{0, true}, {1, false}}));
+  EXPECT_TRUE(poll(first).empty());
 
   // A merge by either driver makes the filter mandatory for both.
   target.mergeFilter(0, required);
