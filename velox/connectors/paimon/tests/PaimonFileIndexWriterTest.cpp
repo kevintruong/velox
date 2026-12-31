@@ -103,13 +103,13 @@ class PaimonFileIndexWriterTest : public testing::Test,
         /*schemaId=*/0,
         rowType(),
         {{1, {}}, {2, {}}, {3, {}}, {4, {{-1, {}}, {-1, {}}}}},
-        /*timestampPrecisions=*/{{"ts", 6}},
-        /*charLengths=*/{},
+        /*types=*/{"INT", "STRING", "TIMESTAMP(6)", "MAP<STRING, BIGINT>"},
         /*partitionKeys=*/{},
         /*primaryKeys=*/{},
         std::move(options),
         /*overwrite=*/false,
-        /*restore=*/nullptr);
+        /*restore=*/nullptr,
+        /*schemas=*/{});
   }
 
   // Options of a bloom filter and a bitmap index of each column, and of the

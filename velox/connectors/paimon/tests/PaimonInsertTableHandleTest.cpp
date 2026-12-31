@@ -23,6 +23,8 @@
 
 #include "velox/common/base/Exceptions.h"
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/connectors/paimon/PaimonBinaryRow.h"
+#include "velox/connectors/paimon/PaimonTableOptions.h"
 
 namespace facebook::velox::connector::paimon {
 namespace {
@@ -36,7 +38,8 @@ class TestWriteRestore : public PaimonWriteRestore {
 
   Bucket restore(std::string_view /*partition*/, int32_t /*bucket*/)
       const override {
-    return {totalBuckets_, maxSequenceNumber_};
+    return {
+        .totalBuckets = totalBuckets_, .maxSequenceNumber = maxSequenceNumber_};
   }
 
   std::string toString() const override {
@@ -77,14 +80,18 @@ struct HandleArgs {
       {"tags", ARRAY(VARCHAR())},
   })};
   std::vector<PaimonFieldId> fieldIds{{0, {}}, {1, {}}, {2, {}}, {3, {{}}}};
-  std::unordered_map<std::string, int32_t> timestampPrecisions{{"ts", 6}};
-  std::unordered_map<std::string, int32_t> charLengths{};
+  std::vector<std::string> types{
+      "BIGINT",
+      "STRING",
+      "TIMESTAMP(6)",
+      "ARRAY<STRING>"};
   std::vector<std::string> partitionKeys{"dt"};
   std::vector<std::string> primaryKeys{};
   std::unordered_map<std::string, std::string> options{};
   bool overwrite{false};
   std::shared_ptr<const PaimonWriteRestore> restore{
       std::make_shared<TestWriteRestore>(4, 9)};
+  std::unordered_map<int64_t, PaimonTableHandle::Schema> schemas{};
 };
 
 std::shared_ptr<const PaimonInsertTableHandle> makeHandle(HandleArgs args) {
@@ -93,13 +100,13 @@ std::shared_ptr<const PaimonInsertTableHandle> makeHandle(HandleArgs args) {
       args.schemaId,
       std::move(args.rowType),
       std::move(args.fieldIds),
-      std::move(args.timestampPrecisions),
-      std::move(args.charLengths),
+      args.types,
       std::move(args.partitionKeys),
       std::move(args.primaryKeys),
       std::move(args.options),
       args.overwrite,
-      std::move(args.restore));
+      std::move(args.restore),
+      std::move(args.schemas));
 }
 
 class PaimonInsertTableHandleTest : public testing::Test {
@@ -118,8 +125,7 @@ TEST_F(PaimonInsertTableHandleTest, defaults) {
   EXPECT_EQ(handle->schemaId(), 3);
   EXPECT_EQ(*handle->rowType(), *args.rowType);
   EXPECT_EQ(handle->fieldIds(), args.fieldIds);
-  EXPECT_EQ(handle->timestampPrecision("ts"), 6);
-  EXPECT_EQ(handle->charLength("dt"), 0);
+  EXPECT_EQ(handle->columnType("ts").toString(), "TIMESTAMP(6)");
   EXPECT_THAT(handle->partitionKeys(), testing::ElementsAre("dt"));
   EXPECT_THAT(handle->primaryKeys(), testing::IsEmpty());
   EXPECT_THAT(handle->options(), testing::IsEmpty());
@@ -137,6 +143,7 @@ TEST_F(PaimonInsertTableHandleTest, defaults) {
   EXPECT_EQ(options.dataFileExtension, ".parquet");
   EXPECT_EQ(options.dataFilePathDirectory, std::nullopt);
   EXPECT_EQ(options.targetFileSize, 256 << 20);
+  EXPECT_EQ(options.writeBatchSize, 1'024);
   EXPECT_EQ(options.partitionDefaultName, "__DEFAULT_PARTITION__");
   EXPECT_TRUE(options.partitionLegacyName);
   EXPECT_TRUE(options.statsDenseStore);
@@ -160,6 +167,7 @@ TEST_F(PaimonInsertTableHandleTest, options) {
               {"data-file.prefix", "part-"},
               {"data-file.path-directory", "data"},
               {"target-file-size", "64 mb"},
+              {PaimonTableOptions::kWriteBatchSize, "100"},
               {"partition.default-name", "null"},
               {"partition.legacy-name", "false"},
               {"metadata.stats-dense-store", "FALSE"},
@@ -175,6 +183,7 @@ TEST_F(PaimonInsertTableHandleTest, options) {
   EXPECT_EQ(options.dataFileExtension, ".nimble");
   EXPECT_EQ(options.dataFilePathDirectory, "data");
   EXPECT_EQ(options.targetFileSize, 64 << 20);
+  EXPECT_EQ(options.writeBatchSize, 100);
   EXPECT_EQ(options.partitionDefaultName, "null");
   EXPECT_FALSE(options.partitionLegacyName);
   EXPECT_FALSE(options.statsDenseStore);
@@ -242,6 +251,7 @@ HandleArgs indexedTableArgs(
           {"counts", MAP(INTEGER(), INTEGER())},
           {"times", MAP(VARCHAR(), TIMESTAMP())},
           {"amount", DECIMAL(20, 2)},
+          {"words", MAP(VARCHAR(), INTEGER())},
       }),
       .fieldIds =
           {{0, {}},
@@ -254,8 +264,21 @@ HandleArgs indexedTableArgs(
            {7, {}},
            {8, {{-1, {}}, {-1, {}}}},
            {9, {{-1, {}}, {-1, {}}}},
-           {10, {}}},
-      .timestampPrecisions = {{"ts", 6}},
+           {10, {}},
+           {11, {{-1, {}}, {-1, {}}}}},
+      .types =
+          {"BIGINT",
+           "STRING",
+           "TIMESTAMP(6)",
+           "ARRAY<STRING>",
+           "MAP<STRING, INT>",
+           "BOOLEAN",
+           "BYTES",
+           "DECIMAL(10, 2)",
+           "MAP<INT, INT>",
+           "MAP<STRING, TIMESTAMP(6)>",
+           "DECIMAL(20, 2)",
+           "MULTISET<STRING>"},
       .options = std::move(options),
   };
 }
@@ -459,8 +482,11 @@ TEST_F(PaimonInsertTableHandleTest, invalidFileIndexes) {
        "Paimon table option must be for a column that a file index is of: "
        "file-index.bloom-filter.id.items"},
       {{{"file-index.bloom-filter.columns", "id[a]"}},
-       "(BIGINT vs. MAP) Paimon file index of a map key must be of a map "
-       "column: id[a]"},
+       "Paimon file index of a map key must be of a map column: id[a] BIGINT"},
+      // A multiset is a MAP in Velox, but Paimon Java indexes no keys of it.
+      {{{"file-index.bloom-filter.columns", "words[a]"}},
+       "Paimon file index of a map key must be of a map column: words[a] "
+       "MULTISET<STRING>"},
       {{{"file-index.bloom-filter.columns", "counts[1]"}},
        "(INTEGER vs. VARCHAR) Paimon file index of a map key must be of a map "
        "with VARCHAR keys: counts[1]"},
@@ -538,7 +564,7 @@ TEST_F(PaimonInsertTableHandleTest, invalidFileIndexes) {
 
   // A range-bitmap index keeps the microseconds of timestamps.
   auto args = indexedTableArgs({{"file-index.range-bitmap.columns", "ts"}});
-  args.timestampPrecisions = {{"ts", 7}};
+  args.types[2] = "TIMESTAMP(7)";
   VELOX_ASSERT_THROW(
       makeHandle(std::move(args)),
       "(7 vs. 6) Paimon range-bitmap index of TIMESTAMP values must have a "
@@ -682,6 +708,391 @@ TEST_F(PaimonInsertTableHandleTest, fixedBuckets) {
   }
 }
 
+TEST_F(PaimonInsertTableHandleTest, appendCompaction) {
+  using AppendCompaction =
+      PaimonInsertTableHandle::WriteOptions::AppendCompaction;
+  struct TestParam {
+    std::unordered_map<std::string, std::string> options;
+    std::optional<AppendCompaction> appendCompaction;
+
+    std::string debugString() const {
+      return fmt::format("options {}", fmt::join(options, ", "));
+    }
+  };
+  // Writes compact only fixed buckets, which data-evolution tables do not
+  // have in Paimon Java.
+  const std::vector<TestParam> testSettings = {
+      {{{"bucket", "4"}, {"bucket-key", "id"}}, AppendCompaction{}},
+      {{{"bucket", "4"},
+        {"bucket-key", "id"},
+        {"write-only", "true"},
+        {"compaction.min.file-num", "3"}},
+       AppendCompaction{
+           .writeOnly = true,
+           .minFileNum = 3,
+       }},
+      {{}, std::nullopt},
+      {{{"bucket", "4"},
+        {"bucket-key", "id"},
+        {"data-evolution.enabled", "true"}},
+       std::nullopt},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    EXPECT_EQ(
+        makeHandle({.options = testData.options})
+            ->writeOptions()
+            .appendCompaction,
+        testData.appendCompaction);
+  }
+}
+
+// Returns the arguments of a handle of a table partitioned by 'dt' with the
+// primary key (dt, name, id), and table options 'options' with 2 fixed buckets
+// unless they set 'bucket'.
+HandleArgs primaryKeyTableArgs(
+    std::unordered_map<std::string, std::string> options) {
+  options.emplace("bucket", "2");
+  return {
+      .rowType = ROW({
+          {"id", BIGINT()},
+          {"dt", VARCHAR()},
+          {"name", VARCHAR()},
+          {"kind", VARCHAR()},
+          {"price", DOUBLE()},
+      }),
+      .fieldIds = {{0, {}}, {1, {}}, {2, {}}, {3, {}}, {4, {}}},
+      .types = {"BIGINT", "STRING", "STRING", "STRING", "DOUBLE"},
+      .primaryKeys = {"dt", "name", "id"},
+      .options = std::move(options),
+  };
+}
+
+TEST_F(PaimonInsertTableHandleTest, primaryKey) {
+  {
+    const auto handle = makeHandle(primaryKeyTableArgs({}));
+    const auto& options = handle->writeOptions();
+    ASSERT_TRUE(options.primaryKeyOptions.has_value());
+    const auto& primaryKeyOptions = options.primaryKeyOptions.value();
+    // The data files leave the partition columns out of the keys.
+    EXPECT_THAT(primaryKeyOptions.keys, testing::ElementsAre("name", "id"));
+    EXPECT_EQ(
+        primaryKeyOptions.mergeOptions.mergeEngine,
+        PaimonMergeEngine::kDeduplicate);
+    EXPECT_EQ(primaryKeyOptions.rowKindField, std::nullopt);
+    EXPECT_FALSE(primaryKeyOptions.ignoreUpdateBefore);
+    EXPECT_FALSE(primaryKeyOptions.thinMode);
+    EXPECT_EQ(primaryKeyOptions.writeBufferSize, 256 << 20);
+    EXPECT_THAT(options.bucketKeys, testing::ElementsAre("name", "id"));
+    EXPECT_EQ(options.targetFileSize, 128 << 20);
+    EXPECT_TRUE(options.restoreBuckets);
+  }
+  {
+    // Writes to primary-key tables restore buckets unless they overwrite,
+    // whatever 'write-only' says.
+    const auto handle = makeHandle(primaryKeyTableArgs({
+        {"merge-engine", "First-Row"},
+        {"rowkind.field", "kind"},
+        {"ignore-update-before", "true"},
+        {"data-file.thin-mode", "true"},
+        {"write-buffer-size", "64 mb"},
+        {"target-file-size", "1 mb"},
+        {"write-only", "true"},
+    }));
+    const auto& options = handle->writeOptions();
+    const auto& primaryKeyOptions = options.primaryKeyOptions.value();
+    EXPECT_EQ(
+        primaryKeyOptions.mergeOptions.mergeEngine,
+        PaimonMergeEngine::kFirstRow);
+    EXPECT_EQ(primaryKeyOptions.rowKindField, "kind");
+    EXPECT_TRUE(primaryKeyOptions.ignoreUpdateBefore);
+    EXPECT_TRUE(primaryKeyOptions.thinMode);
+    EXPECT_EQ(primaryKeyOptions.writeBufferSize, 64 << 20);
+    EXPECT_EQ(options.targetFileSize, 1 << 20);
+    EXPECT_TRUE(options.restoreBuckets);
+
+    auto args = primaryKeyTableArgs({{"write-only", "true"}});
+    args.overwrite = true;
+    args.restore = nullptr;
+    EXPECT_FALSE(makeHandle(args)->writeOptions().restoreBuckets);
+  }
+}
+
+TEST_F(PaimonInsertTableHandleTest, keyComparator) {
+  auto args = primaryKeyTableArgs({});
+  args.rowType =
+      ROW({{"id", BIGINT()}, {"dt", VARCHAR()}, {"ts", TIMESTAMP()}});
+  args.fieldIds = {{0, {}}, {1, {}}, {2, {}}};
+  args.types = {"BIGINT", "STRING", "TIMESTAMP(6)"};
+  args.primaryKeys = {"dt", "ts", "id"};
+  const auto comparator = makeHandle(args)->keyComparator();
+  // Data files leave the partition columns out of their min and max keys, and
+  // store a TIMESTAMP key as its precision asks.
+  const auto key = [](const Timestamp& timestamp, int64_t id) {
+    auto writer = PaimonBinaryWriter::row(2);
+    writer.writeTimestamp(0, timestamp, /*precision=*/6);
+    writer.writeLong(1, id);
+    return PaimonBinaryRow::serialize(2, writer.complete());
+  };
+  const Timestamp earlier{1, 2'000};
+  const Timestamp later{1, 3'000};
+  EXPECT_LT(comparator.compare(key(earlier, 9), key(later, 1)), 0);
+  EXPECT_GT(comparator.compare(key(later, 2), key(later, 1)), 0);
+  EXPECT_EQ(comparator.compare(key(later, 1), key(later, 1)), 0);
+
+  VELOX_ASSERT_THROW(
+      makeHandle(HandleArgs{})->keyComparator(),
+      "Paimon table must have primary keys");
+}
+
+// Writes do not do lookup and full compactions, so they leave them to a
+// dedicated job for the primary-key tables that need them, which 'write-only'
+// asks for.
+TEST_F(PaimonInsertTableHandleTest, primaryKeyNeedsCompaction) {
+  struct TestParam {
+    std::unordered_map<std::string, std::string> options;
+    // Option that the error names.
+    std::string option;
+
+    std::string debugString() const {
+      return option;
+    }
+  };
+  const std::vector<TestParam> testSettings = {
+      {{{"deletion-vectors.enabled", "true"}},
+       "'deletion-vectors.enabled' = true"},
+      {{{"merge-engine", "First-Row"}}, "'merge-engine' = first-row"},
+      {{{"changelog-producer", "Lookup"}}, "'changelog-producer' = lookup"},
+      {{{"changelog-producer", "full-compaction"}},
+       "'changelog-producer' = full-compaction"},
+      {{{"force-lookup", "true"}}, "'force-lookup' = true"},
+  };
+  // Writes to fixed buckets restore them.
+  const auto restoresBuckets = [&](const auto& options) {
+    return makeHandle(primaryKeyTableArgs(options))
+        ->writeOptions()
+        .restoreBuckets;
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    const auto error = fmt::format(
+        "Paimon writes do not support lookup and full compactions, so table "
+        "option 'write-only' must be true for a primary-key table with: {}",
+        testData.option);
+    auto options = testData.options;
+    VELOX_ASSERT_THROW(makeHandle(primaryKeyTableArgs(options)), error);
+    // 'write-only' overrides its fallback name 'write.compaction-skip'.
+    options["write-only"] = "false";
+    options["write.compaction-skip"] = "true";
+    VELOX_ASSERT_THROW(makeHandle(primaryKeyTableArgs(options)), error);
+    options.erase("write-only");
+    EXPECT_TRUE(restoresBuckets(options));
+    options.erase("write.compaction-skip");
+    options["write-only"] = "true";
+    EXPECT_TRUE(restoresBuckets(options));
+  }
+}
+
+TEST_F(PaimonInsertTableHandleTest, primaryKeyCompaction) {
+  using Compaction =
+      PaimonInsertTableHandle::WriteOptions::PrimaryKeyOptions::Compaction;
+  const auto compaction =
+      [&](std::unordered_map<std::string, std::string> options) {
+        return makeHandle(primaryKeyTableArgs(std::move(options)))
+            ->writeOptions()
+            .primaryKeyOptions->compaction;
+      };
+  EXPECT_EQ(compaction({}), Compaction{});
+  EXPECT_TRUE(compaction({{"write-only", "true"}}).writeOnly);
+  EXPECT_TRUE(compaction({{"write.compaction-skip", "true"}}).writeOnly);
+  // The number of levels is one more than the trigger unless set.
+  EXPECT_EQ(
+      compaction({{"num-sorted-run.compaction-trigger", "3"}}),
+      (Compaction{.numSortedRunCompactionTrigger = 3, .numLevels = 4}));
+  EXPECT_EQ(
+      compaction({{"num-sorted-run.compaction-trigger", "2147483647"}})
+          .numLevels,
+      std::numeric_limits<int32_t>::max());
+  EXPECT_EQ(
+      compaction({
+          {"num-sorted-run.compaction-trigger", "3"},
+          {"num-levels", "10"},
+          {"compaction.max-size-amplification-percent", "300"},
+          {"compaction.size-ratio", "5"},
+          {"compaction.force-up-level-0", "true"},
+          {"compaction.offpeak.start.hour", "22"},
+          {"compaction.offpeak.end.hour", "6"},
+          {"compaction.offpeak-ratio", "20"},
+          {"compaction.optimization-interval", "30 min"},
+          {"compaction.total-size-threshold", "1 gb"},
+          {"compaction.incremental-size-threshold", "64 mb"},
+          {"compaction.force-rewrite-all-files", "true"},
+          {"chain-table.enabled", "true"},
+      }),
+      (Compaction{
+          .numSortedRunCompactionTrigger = 3,
+          .numLevels = 10,
+          .maxSizeAmplificationPercent = 300,
+          .sizeRatio = 5,
+          .forceUpLevel0 = true,
+          .offPeakStartHour = 22,
+          .offPeakEndHour = 6,
+          .offPeakRatio = 20,
+          .optimizationIntervalMs = 1'800'000,
+          .totalSizeThreshold = int64_t{1} << 30,
+          .incrementalSizeThreshold = 64 << 20,
+          .forceRewriteAllFiles = true,
+          .keepDeletes = true,
+      }));
+  VELOX_ASSERT_THROW(
+      compaction({{"num-levels", "two"}}),
+      "Paimon table option must be an integer: num-levels");
+  VELOX_ASSERT_THROW(
+      compaction({{"compaction.optimization-interval", "1 week"}}),
+      "Paimon table option must be a duration: "
+      "compaction.optimization-interval");
+  VELOX_ASSERT_THROW(
+      compaction({{"compaction.total-size-threshold", "1 pb"}}),
+      "Paimon table option must be a memory size: "
+      "compaction.total-size-threshold");
+}
+
+TEST_F(PaimonInsertTableHandleTest, primaryKeyStatsModes) {
+  using ColumnStatsMode =
+      PaimonInsertTableHandle::WriteOptions::ColumnStatsMode;
+  using Kind = ColumnStatsMode::Kind;
+  struct TestParam {
+    std::unordered_map<std::string, std::string> options;
+    std::vector<ColumnStatsMode> keyStatsModes;
+    std::vector<ColumnStatsMode> statsModes;
+
+    std::string debugString() const {
+      return fmt::format("options {}", fmt::join(options, ", "));
+    }
+  };
+  const ColumnStatsMode none{.kind = Kind::kNone};
+  const ColumnStatsMode counts{.kind = Kind::kCounts};
+  const ColumnStatsMode truncate{.kind = Kind::kTruncate, .truncateLength = 16};
+  const ColumnStatsMode truncate128{
+      .kind = Kind::kTruncate, .truncateLength = 128};
+  const ColumnStatsMode full{.kind = Kind::kFull};
+  // The data files have the columns _KEY_name, _KEY_id unless thin mode,
+  // _SEQUENCE_NUMBER, _VALUE_KIND, id, dt, name, kind and price.
+  const std::vector<TestParam> testSettings = {
+      // The _KEY_, _SEQUENCE_NUMBER and _VALUE_KIND columns take
+      // 'truncate(128)', and with thin mode so do the key columns of the
+      // table, without counting them towards
+      // 'metadata.stats-keep-first-n-columns'.
+      {{},
+       {truncate128, truncate128},
+       std::vector<ColumnStatsMode>(5, truncate)},
+      {{{"data-file.thin-mode", "true"}},
+       {truncate128, truncate128},
+       {truncate128, truncate, truncate128, truncate, truncate}},
+      {{{"metadata.stats-mode", "full"},
+        {"metadata.stats-keep-first-n-columns", "2"}},
+       {truncate128, truncate128},
+       {full, full, none, none, none}},
+      {{{"fields._KEY_id.stats-mode", "counts"},
+        {"metadata.stats-keep-first-n-columns", "2"}},
+       {truncate128, counts},
+       {truncate, none, none, none, none}},
+      {{{"data-file.thin-mode", "true"}, {"fields.id.stats-mode", "full"}},
+       {truncate128, full},
+       {full, truncate, truncate128, truncate, truncate}},
+      // Nimble files take the same modes.
+      {{{"file.format", "nimble"},
+        {"metadata.stats-mode", "full"},
+        {"metadata.stats-keep-first-n-columns", "2"}},
+       {truncate128, truncate128},
+       {full, full, none, none, none}},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    const auto handle = makeHandle(primaryKeyTableArgs(testData.options));
+    const auto& options = handle->writeOptions();
+    EXPECT_EQ(options.primaryKeyOptions->keyStatsModes, testData.keyStatsModes);
+    EXPECT_EQ(options.statsModes, testData.statsModes);
+  }
+}
+
+TEST_F(PaimonInsertTableHandleTest, invalidPrimaryKeys) {
+  struct TestParam {
+    HandleArgs args;
+    std::string error;
+
+    std::string debugString() const {
+      return error;
+    }
+  };
+  // Returns the arguments of primaryKeyTableArgs() with the primary key
+  // 'primaryKeys'.
+  const auto withPrimaryKeys = [](std::vector<std::string> primaryKeys) {
+    auto args = primaryKeyTableArgs({});
+    args.primaryKeys = std::move(primaryKeys);
+    return args;
+  };
+  // Returns the arguments of primaryKeyTableArgs() with a column 'name'.
+  const auto withColumn = [](const std::string& name) {
+    auto args = primaryKeyTableArgs({});
+    args.rowType = ROW(
+        {{"id", BIGINT()},
+         {"dt", VARCHAR()},
+         {"name", VARCHAR()},
+         {"kind", VARCHAR()},
+         {name, DOUBLE()}});
+    return args;
+  };
+  const std::vector<TestParam> testSettings = {
+      {withPrimaryKeys({"x"}), "Unknown Paimon primary key: x"},
+      {withPrimaryKeys({"id", "id"}), "Duplicate Paimon primary key: id"},
+      {{.primaryKeys = {"tags"}, .options = {{"bucket", "2"}}},
+       "Paimon primary key must not be an ARRAY, MAP or ROW column: tags"},
+      {withPrimaryKeys({"dt"}),
+       "Paimon primary keys must not all be partition columns: [dt]"},
+      {withColumn("_KEY_price"),
+       "Paimon column name must not start with _KEY_: _KEY_price"},
+      {withColumn("_SEQUENCE_NUMBER"),
+       "Paimon column name must not be a system column name: "
+       "_SEQUENCE_NUMBER"},
+      {withColumn("rowkind"),
+       "Paimon column name must not be a system column name: rowkind"},
+      {primaryKeyTableArgs({{"bucket", "-1"}}),
+       "Paimon writes to primary-key tables with dynamic buckets are not "
+       "supported yet"},
+      {primaryKeyTableArgs({{"bucket", "-2"}}),
+       "Paimon writes to primary-key tables with postpone buckets are not "
+       "supported yet"},
+      {primaryKeyTableArgs({{"bucket-key", "kind"}}),
+       "Paimon bucket key of a primary-key table must be a primary key: kind"},
+      {primaryKeyTableArgs({{"changelog-producer", "Input"}}),
+       "Paimon writes do not support the 'changelog-producer' table option "
+       "'input' yet"},
+      {primaryKeyTableArgs({{"rowkind.field", "x"}}),
+       "Paimon table option 'rowkind.field' must name a column: x"},
+      {primaryKeyTableArgs({{"rowkind.field", "price"}}),
+       "Paimon table option 'rowkind.field' must name a VARCHAR column: price"},
+      {primaryKeyTableArgs({{"data-evolution.enabled", "true"}}),
+       "Paimon table option 'data-evolution.enabled' must not be true for a "
+       "primary-key table"},
+      {primaryKeyTableArgs({{"write-buffer-size", "big"}}),
+       "Paimon table option must be a memory size: write-buffer-size"},
+      {primaryKeyTableArgs({{"ignore-update-before", "1"}}),
+       "Paimon table option must be true or false: ignore-update-before"},
+      {primaryKeyTableArgs({{"data-file.thin-mode", "yes"}}),
+       "Paimon table option must be true or false: data-file.thin-mode"},
+      {primaryKeyTableArgs({{"write-only", "yes"}}),
+       "Paimon table option must be true or false: write-only"},
+      {primaryKeyTableArgs(
+           {{"merge-engine", "first-row"}, {"sequence.field", "price"}}),
+       "Paimon first-row merge engine does not support sequence.field"},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    VELOX_ASSERT_THROW(makeHandle(testData.args), testData.error);
+  }
+}
+
 TEST_F(PaimonInsertTableHandleTest, invalidOptions) {
   struct TestParam {
     std::unordered_map<std::string, std::string> options;
@@ -718,7 +1129,8 @@ TEST_F(PaimonInsertTableHandleTest, invalidOptions) {
        "Paimon table option must be a Parquet compression codec: "
        "parquet.compression"},
       {{{"rowkind.field", "kind"}},
-       "Paimon writes do not support the 'rowkind.field' table option yet"},
+       "Paimon writes to append-only tables do not support the "
+       "'rowkind.field' table option yet"},
       {{{"data-file.external-paths", "s3://bucket/path"},
         {"data-file.external-paths.strategy", "Round-Robin"}},
        "Paimon writes do not support external data file paths yet"},
@@ -726,6 +1138,11 @@ TEST_F(PaimonInsertTableHandleTest, invalidOptions) {
        "Paimon table option 'data-file.path-directory' must not be empty"},
       {{{"target-file-size", "1.5 gb"}},
        "Paimon table option must be a memory size: target-file-size"},
+      {{{PaimonTableOptions::kWriteBatchSize, "0"}},
+       "(0 vs. 0) Paimon table option must be greater than 0: "
+       "write.batch-size"},
+      {{{PaimonTableOptions::kWriteBatchSize, "1k"}},
+       "Paimon table option must be an integer: write.batch-size"},
       {{{"partition.legacy-name", "yes"}},
        "Paimon table option must be true or false: partition.legacy-name"},
       {{{"metadata.stats-mode", "min-max"}},
@@ -765,43 +1182,57 @@ TEST_F(PaimonInsertTableHandleTest, invalidSchema) {
       makeHandle({.fieldIds = {{0, {}}, {1, {}}, {2, {}}, {0, {{}}}}}),
       "Duplicate Paimon field ID: 0");
   VELOX_ASSERT_THROW(
-      makeHandle({.timestampPrecisions = {}}),
-      "Paimon TIMESTAMP column must have a precision: ts");
+      makeHandle({.types = {"BIGINT", "STRING"}}),
+      "(2 vs. 4) Paimon write must have a Paimon type for each column");
   VELOX_ASSERT_THROW(
-      makeHandle({.timestampPrecisions = {{"ts", 10}}}),
-      "(10 vs. 9) Precision of a Paimon TIMESTAMP column must be from 0 to 9: "
-      "ts");
+      makeHandle({.types = {"INT", "STRING", "TIMESTAMP(6)", "ARRAY<STRING>"}}),
+      "Paimon type must map to the Velox type of its column: Paimon "
+      "type INT, Velox type BIGINT");
   VELOX_ASSERT_THROW(
-      makeHandle({.timestampPrecisions = {{"ts", -1}}}),
-      "(-1 vs. 0) Precision of a Paimon TIMESTAMP column must be from 0 to 9: "
-      "ts");
-  VELOX_ASSERT_THROW(
-      makeHandle({.timestampPrecisions = {{"ts", 3}, {"id", 3}}}),
-      "(2 vs. 1) Paimon timestamp precisions must be of TIMESTAMP columns");
-  VELOX_ASSERT_THROW(
-      makeHandle({.charLengths = {{"x", 4}}}),
-      "Paimon CHAR column must be a column: x");
-  VELOX_ASSERT_THROW(
-      makeHandle({.charLengths = {{"id", 4}}}),
-      "Paimon CHAR column must be a VARCHAR column: id");
-  VELOX_ASSERT_THROW(
-      makeHandle({.charLengths = {{"dt", 0}}}),
-      "(0 vs. 0) Length of a Paimon CHAR column must be positive: dt");
+      makeHandle(
+          {.types = {"BIGINT", "CHAR(10)", "TIMESTAMP(6)", "ARRAY<STRING>"}}),
+      "Paimon type is not supported yet: CHAR, column type CHAR(10)");
   VELOX_ASSERT_THROW(
       makeHandle({.partitionKeys = {"x"}}),
       "Unknown Paimon partition column: x");
   VELOX_ASSERT_THROW(
       makeHandle({.partitionKeys = {"dt", "dt"}}),
       "Duplicate Paimon partition column: dt");
+}
+
+// A write takes the schemas of the existing files that its compactions read,
+// as table handles take them: none when every file has the current schema, or
+// else the current schema and every other schema of a file.
+TEST_F(PaimonInsertTableHandleTest, schemas) {
+  const HandleArgs args;
+  const PaimonTableHandle::Schema current{
+      .rowType = args.rowType,
+      .fieldIds = args.fieldIds,
+      .types = {"BIGINT", "STRING", "TIMESTAMP(6)", "ARRAY<STRING>"}};
+  const PaimonTableHandle::Schema old{
+      .rowType = ROW({{"id", INTEGER()}, {"dt", VARCHAR()}}),
+      .fieldIds = {{0, {}}, {1, {}}},
+      .types = {"INT", "STRING"}};
+  const auto handle = makeHandle({.schemas = {{1, old}, {3, current}}});
+  EXPECT_EQ(handle->schemas().size(), 2);
+  EXPECT_EQ(*handle->schemas().at(1).rowType, *old.rowType);
+  EXPECT_EQ(handle->schemas().at(3).types, current.types);
+  const auto copy =
+      ISerializable::deserialize<PaimonInsertTableHandle>(handle->serialize());
+  EXPECT_EQ(copy->serialize(), handle->serialize());
+  EXPECT_EQ(copy->schemas().at(1).fieldIds, old.fieldIds);
+  EXPECT_EQ(copy->schemas().at(3).types, current.types);
+
+  EXPECT_THAT(makeHandle({})->schemas(), testing::IsEmpty());
+  EXPECT_FALSE(makeHandle({})->serialize().count("schemas"));
   VELOX_ASSERT_THROW(
-      makeHandle({.primaryKeys = {"id"}}),
-      "Paimon writes to primary-key tables are not supported yet");
+      makeHandle({.schemas = {{1, old}}}),
+      "Paimon table schemas must include the current schema: 3");
 }
 
 TEST_F(PaimonInsertTableHandleTest, serde) {
   {
     const auto handle = makeHandle({
-        .charLengths = {{"dt", 10}},
         .options = {{"bucket", "4"}, {"bucket-key", "id"}},
     });
     EXPECT_EQ(
@@ -815,8 +1246,7 @@ TEST_F(PaimonInsertTableHandleTest, serde) {
     EXPECT_EQ(copy->serialize(), handle->serialize());
     EXPECT_EQ(copy->toString(), handle->toString());
     EXPECT_EQ(copy->fieldIds(), handle->fieldIds());
-    EXPECT_EQ(copy->timestampPrecision("ts"), 6);
-    EXPECT_EQ(copy->charLength("dt"), 10);
+    EXPECT_EQ(copy->columnType("ts").toString(), "TIMESTAMP(6)");
     EXPECT_EQ(copy->options(), handle->options());
     EXPECT_EQ(copy->restore()->toString(), "TestWriteRestore[4, 9]");
   }
