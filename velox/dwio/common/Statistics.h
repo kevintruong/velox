@@ -638,6 +638,9 @@ struct RuntimeStats {
   /// Merges one split's format-specific and per-column statistics.
   void mergeFrom(const SplitStats& split);
 
+  /// Merges all statistics from another RuntimeStats instance.
+  void mergeFrom(const RuntimeStats& other);
+
   // Exports collected counters as runtime metrics.
   std::unordered_map<std::string, RuntimeMetric> toRuntimeMetricMap() const;
 };

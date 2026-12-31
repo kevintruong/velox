@@ -92,8 +92,33 @@ class PaimonSpecialFields {
   static constexpr int32_t kValueKindFieldId{
       std::numeric_limits<int32_t>::max() - 2};
 
+  /// Column of the row ID of each row of an append-only table with row
+  /// tracking, as Paimon Java's SpecialFields.ROW_ID names it.
+  static constexpr std::string_view kRowIdColumn{"_ROW_ID"};
+
+  /// VARCHAR column of Paimon Java's audit_log and binlog system tables that
+  /// holds the kind of each row as paimonRowKindString() returns it. Readers
+  /// take it from _VALUE_KIND, and append-only tables have only INSERT rows.
+  static constexpr std::string_view kRowKindColumn{"rowkind"};
+
+  /// Field ID of the rowkind column of Paimon Java's audit_log and binlog
+  /// system tables, as Paimon Java's SpecialFields.ROW_KIND has it. Data files
+  /// have no such column.
+  static constexpr int32_t kRowKindFieldId{
+      std::numeric_limits<int32_t>::max() - 4};
+
+  /// INT column of the level of the data file of each row, which Paimon Java's
+  /// readers of primary-key tables add, as Paimon Java's SpecialFields.LEVEL
+  /// names it.
+  static constexpr std::string_view kLevelColumn{"_LEVEL"};
+
   /// Name prefix of the key columns.
   static constexpr std::string_view kKeyColumnPrefix{"_KEY_"};
+
+  /// Returns whether 'name' is the name of a system column, which no column of
+  /// a table has: one of the columns above or a key column. Same as Paimon
+  /// Java's SpecialFields.isSystemField().
+  static bool isSystemColumn(std::string_view name);
 
   /// Returns the field ID of the _KEY_<name> column of primary-key data files
   /// that copies the key column with field ID 'fieldId', as Paimon Java's

@@ -145,17 +145,6 @@ class QueryConfig {
   /// value when the new property is absent.
   bool ignoreTimeZoneLabel() const;
 
-#ifdef VELOX_ENABLE_BACKWARD_COMPATIBILITY
-  /// Deprecated config key retained while downstream callers migrate.
-  static constexpr const char* kUseSessionTimezoneForTimestampWithTimezone =
-      "use_session_timezone_for_timestamp_with_timezone";
-
-  /// Legacy API. Prefer ignoreTimeZoneLabel().
-  bool useSessionTimezoneForTimestampWithTimezone() const {
-    return ignoreTimeZoneLabel();
-  }
-#endif // VELOX_ENABLE_BACKWARD_COMPATIBILITY
-
   /// Whether to use the simplified expression evaluation path. False by
   /// default.
   VELOX_QUERY_CONFIG(
@@ -1155,9 +1144,9 @@ class QueryConfig {
       16,
       "Maximum bytes stored in prefix-sort buffer for a string key.")
 
-  /// Rollout switch enabling variable-length KeyEncoder prefix packing in
-  /// prefix-sort instead of fixed-width per-key slots. When enabled, keys
-  /// following a string key are also normalized and string keys are bounded by
+  /// Enables variable-length KeyEncoder prefix packing in prefix-sort instead
+  /// of fixed-width per-key slots. When enabled, keys following a string key
+  /// are also normalized and string keys are bounded by
   /// prefixsort_normalized_key_max_bytes rather than
   /// prefixsort_max_string_prefix_length.
   VELOX_QUERY_CONFIG(
@@ -1165,8 +1154,8 @@ class QueryConfig {
       prefixSortPackedPrefixEnabled,
       "prefixsort_packed_prefix_enabled",
       bool,
-      false,
-      "Rollout switch enabling variable-length KeyEncoder packed prefix-sort mode (keys after strings also normalize; strings are bounded by prefixsort_normalized_key_max_bytes instead of prefixsort_max_string_prefix_length).")
+      true,
+      "Enable variable-length KeyEncoder packed prefix-sort mode (keys after strings also normalize; strings are bounded by prefixsort_normalized_key_max_bytes instead of prefixsort_max_string_prefix_length).")
 
   /// Enable query tracing flag.
   VELOX_QUERY_CONFIG(
@@ -1888,12 +1877,6 @@ class QueryConfig {
     kExcludeDeltaSplits = 1,
     /// Every table scan tracks row size.
     kEnabledForAll = 2,
-#ifdef VELOX_ENABLE_BACKWARD_COMPATIBILITY
-    // TODO: Remove once Prestissimo migrates.
-    DISABLED = kDisabled,
-    EXCLUDE_DELTA_SPLITS = kExcludeDeltaSplits,
-    ENABLED_FOR_ALL = kEnabledForAll,
-#endif // VELOX_ENABLE_BACKWARD_COMPATIBILITY
   };
 
   RowSizeTrackingMode rowSizeTrackingMode() const {
