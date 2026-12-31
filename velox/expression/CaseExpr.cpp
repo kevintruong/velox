@@ -25,14 +25,16 @@ namespace facebook::velox::exec {
 CaseExpr::CaseExpr(
     TypePtr type,
     const std::vector<ExprPtr>& inputs,
-    bool inputsSupportFlatNoNullsFastPath)
+    bool inputsSupportFlatNoNullsFastPath,
+    std::string tag)
     : CaseExprBase(
           SpecialFormKind::kCase,
           std::move(type),
           inputs,
           expression::kCase,
           /*hasSubject=*/true,
-          inputsSupportFlatNoNullsFastPath),
+          inputsSupportFlatNoNullsFastPath,
+          std::move(tag)),
       ordinaryEqualityMode_(
           core::ExprCompilationContext::current().ordinaryEqualityMode) {
   VELOX_CHECK_GE(
@@ -236,11 +238,15 @@ ExprPtr CaseCallToSpecialForm::constructSpecialForm(
     const TypePtr& type,
     std::vector<ExprPtr>&& compiledChildren,
     bool /* trackCpuUsage */,
-    const core::QueryConfig& /*config*/) {
+    const core::QueryConfig& /*config*/,
+    std::string_view tag) {
   const bool inputsSupportFlatNoNullsFastPath =
       Expr::allSupportFlatNoNullsFastPath(compiledChildren);
   return std::make_shared<CaseExpr>(
-      type, std::move(compiledChildren), inputsSupportFlatNoNullsFastPath);
+      type,
+      std::move(compiledChildren),
+      inputsSupportFlatNoNullsFastPath,
+      std::string(tag));
 }
 
 SpecialFormSignatures CaseCallToSpecialForm::signatures() const {

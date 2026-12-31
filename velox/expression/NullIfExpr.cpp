@@ -23,14 +23,16 @@ namespace facebook::velox::exec {
 NullIfExpr::NullIfExpr(
     std::vector<ExprPtr>&& inputs,
     std::shared_ptr<CastExpr> castExpr,
-    bool trackCpuUsage)
+    bool trackCpuUsage,
+    std::string tag)
     : SpecialForm(
           SpecialFormKind::kNullIf,
           inputs[0]->type(),
           inputs,
           expression::kNullIf,
           /*supportsFlatNoNullsFastPath=*/false,
-          trackCpuUsage),
+          trackCpuUsage,
+          std::move(tag)),
       ordinaryEqualityMode_(
           core::ExprCompilationContext::current().ordinaryEqualityMode),
       castExpr_(std::move(castExpr)),
@@ -140,7 +142,8 @@ ExprPtr NullIfExpr::create(
     std::vector<ExprPtr>&& inputs,
     const TypePtr& commonType,
     bool trackCpuUsage,
-    const core::QueryConfig& config) {
+    const core::QueryConfig& config,
+    std::string_view tag) {
   VELOX_USER_CHECK_EQ(
       inputs.size(),
       2,
@@ -165,11 +168,12 @@ ExprPtr NullIfExpr::create(
             commonType,
             std::move(castInputs),
             /*trackCpuUsage=*/false,
-            config));
+            config,
+            tag));
   }
 
   return std::make_shared<NullIfExpr>(
-      std::move(inputs), std::move(castExpr), trackCpuUsage);
+      std::move(inputs), std::move(castExpr), trackCpuUsage, std::string(tag));
 }
 
 } // namespace facebook::velox::exec
