@@ -190,10 +190,12 @@ struct MapAppendFunction {
     folly::F14FastSet<
         exec::GenericView,
         std::hash<exec::GenericView>,
-        exec::GenericViewEqualsNullAsIndeterminate>
+        exec::GenericViewEqualsNullAsValue>
         existingKeys;
 
     for (const auto& entry : inputMap) {
+      VELOX_USER_CHECK(
+          !entry.first.containsNull(), "map key cannot be indeterminate");
       existingKeys.emplace(entry.first);
     }
 
@@ -202,7 +204,7 @@ struct MapAppendFunction {
     folly::F14FastSet<
         exec::GenericView,
         std::hash<exec::GenericView>,
-        exec::GenericViewEqualsNullAsIndeterminate>
+        exec::GenericViewEqualsNullAsValue>
         newKeys;
 
     auto keysIt = keys.begin();
@@ -211,6 +213,8 @@ struct MapAppendFunction {
     for (; keysIt != keys.end(); ++keysIt, ++valuesIt) {
       if (keysIt->has_value()) {
         const auto& key = keysIt->value();
+        VELOX_USER_CHECK(
+            !key.containsNull(), "map key cannot be indeterminate");
 
         // Check if key already exists in the input map
         VELOX_USER_CHECK(

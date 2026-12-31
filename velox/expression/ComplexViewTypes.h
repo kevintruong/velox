@@ -1026,6 +1026,10 @@ class GenericView {
     return decoded_.isNullAt(index_);
   }
 
+  bool containsNull() const {
+    return isNull() || base()->containsNullAt(decodedIndex());
+  }
+
   const BaseVector* base() const {
     return decoded_.base();
   }
@@ -1141,31 +1145,12 @@ class GenericView {
   vector_size_t index_;
 };
 
-/// Equality for hash containers keyed by GenericView.
-template <CompareFlags::NullHandlingMode mode>
-struct GenericViewEquals {
+/// Equality for hash containers. Nested nulls compare equal to each other.
+struct GenericViewEqualsNullAsValue {
   bool operator()(const GenericView& lhs, const GenericView& rhs) const {
-    const auto result = lhs.compare(rhs, CompareFlags::equality(mode));
-    if constexpr (
-        mode == CompareFlags::NullHandlingMode::kNullAsIndeterminate) {
-      VELOX_USER_CHECK(
-          result.has_value(), "Comparison on null elements is not supported");
-    }
-    return result.value() == 0;
-  }
-};
-
-using GenericViewEqualsNullAsValue =
-    GenericViewEquals<CompareFlags::NullHandlingMode::kNullAsValue>;
-using GenericViewEqualsNullAsIndeterminate =
-    GenericViewEquals<CompareFlags::NullHandlingMode::kNullAsIndeterminate>;
-
-/// map_intersect and map_keys_overlap treat unknown as a non-match.
-struct GenericViewEqualsOrFalse {
-  bool operator()(const GenericView& lhs, const GenericView& rhs) const {
-    static constexpr auto kFlags = CompareFlags::equality(
-        CompareFlags::NullHandlingMode::kNullAsIndeterminate);
-    return lhs.compare(rhs, kFlags) == 0;
+    static constexpr auto kFlags =
+        CompareFlags::equality(CompareFlags::NullHandlingMode::kNullAsValue);
+    return lhs.compare(rhs, kFlags).value() == 0;
   }
 };
 

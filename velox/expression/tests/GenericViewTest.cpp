@@ -166,14 +166,16 @@ TEST_F(GenericViewTest, compare) {
     ASSERT_EQ(reader[0].compare(reader[1], flags).value(), -1);
     ASSERT_EQ(reader[0].compare(reader[0], flags), kIndeterminate);
     ASSERT_TRUE(kEqualAsValues(reader[0], reader[0]));
-    const exec::GenericViewEqualsNullAsIndeterminate checkedEqual;
-    const exec::GenericViewEqualsOrFalse equalOrFalse;
-    VELOX_ASSERT_THROW(
-        checkedEqual(reader[0], reader[0]),
-        "Comparison on null elements is not supported");
-    EXPECT_FALSE(equalOrFalse(reader[0], reader[0]));
-    EXPECT_FALSE(checkedEqual(reader[0], reader[1]));
-    EXPECT_FALSE(equalOrFalse(reader[0], reader[1]));
+    EXPECT_TRUE(reader[0].containsNull());
+    std::unordered_set<
+        exec::GenericView,
+        std::hash<exec::GenericView>,
+        exec::GenericViewEqualsNullAsValue>
+        keys;
+    EXPECT_TRUE(keys.insert(reader[0]).second);
+    EXPECT_FALSE(keys.insert(reader[0]).second);
+    EXPECT_TRUE(keys.contains(reader[0]));
+    EXPECT_FALSE(kEqualAsValues(reader[0], reader[1]));
   }
 }
 

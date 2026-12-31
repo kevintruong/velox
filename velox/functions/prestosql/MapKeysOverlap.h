@@ -98,9 +98,9 @@ struct MapKeysOverlapFunction {
     }
 
     searchKeys_.clear();
-    for (const auto& key : keys) {
-      if (key.has_value()) {
-        searchKeys_.emplace(key.value());
+    for (const auto& key : keys.skipNulls()) {
+      if (!key.containsNull()) {
+        searchKeys_.emplace(key);
       }
     }
 
@@ -123,7 +123,7 @@ struct MapKeysOverlapFunction {
   folly::F14FastSet<
       exec::GenericView,
       std::hash<exec::GenericView>,
-      exec::GenericViewEqualsOrFalse>
+      exec::GenericViewEqualsNullAsValue>
       searchKeys_;
 };
 

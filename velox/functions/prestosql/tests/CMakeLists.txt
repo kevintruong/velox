@@ -94,6 +94,7 @@ add_executable(
   MapKeysOverlapTest.cpp
   MapNormalizeTest.cpp
   MapValuesInRangeTest.cpp
+  MapSubsetTest.cpp
   MapSubsetKeyInRangeTest.cpp
   RemapKeysTest.cpp
   MapTopNTest.cpp

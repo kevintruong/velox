@@ -198,6 +198,7 @@ Velox represents ``Generic<T1>`` inputs as ``GenericView``, which provides the f
 
 - uint64_t **hash** () const : returns the hash used by ``std::hash<GenericView>``
 - bool **isNull** () const   : returns true if the value is NULL
+- bool **containsNull** () const : returns true if the value is NULL or contains a nested NULL
 - std::optional<int32_t> **compare** (const GenericView& other, const CompareFlags flags) const : compares two values using the supplied flags
 - TypeKind **kind** () const : returns TypeKind of the value
 - const TypePtr& **type** () const : returns Velox type of the value
@@ -219,6 +220,8 @@ For duplicate detection that treats nested nulls as equal, use
 When using ``GenericView`` as a key in a Folly F14 or standard unordered
 container, supply an explicit equality predicate consistent with the hash.
 For example, ``array_union`` uses ``GenericViewEqualsNullAsValue``.
+If a function must reject or skip keys with nested nulls, check ``containsNull()``
+before hashing. The container may never compare keys with different hashes.
 Ordered containers require an explicit ordering comparator.
 
 **Temporaries lifetime C++**

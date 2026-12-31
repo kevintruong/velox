@@ -192,7 +192,9 @@ struct MapIntersectFunction {
     searchKeys_.clear();
     searchKeys_.reserve(keys.size());
     for (const auto& key : keys.skipNulls()) {
-      searchKeys_.emplace(key);
+      if (!key.containsNull()) {
+        searchKeys_.emplace(key);
+      }
     }
 
     if (searchKeys_.empty()) [[unlikely]] {
@@ -230,7 +232,7 @@ struct MapIntersectFunction {
   folly::F14FastSet<
       exec::GenericView,
       std::hash<exec::GenericView>,
-      exec::GenericViewEqualsOrFalse>
+      exec::GenericViewEqualsNullAsValue>
       searchKeys_;
 };
 

@@ -17,7 +17,6 @@
 
 #include <folly/container/F14Map.h>
 #include "velox/common/base/Status.h"
-#include "velox/common/base/VeloxException.h"
 #include "velox/expression/ComplexViewTypes.h"
 #include "velox/functions/Udf.h"
 
@@ -46,15 +45,10 @@ struct MultimapFromEntriesFunction {
       VELOX_USER_RETURN(!key.has_value(), "map key cannot be null");
 
       const auto& mapKey = key.value();
-      if (mapKey.base()->containsNullAt(mapKey.decodedIndex())) [[unlikely]] {
-        if (threadSkipErrorDetails()) {
-          return Status::UserError();
-        }
-        // VELOX_USER_RETURN would interpret braces in the rendered key as
-        // format fields when constructing the status.
-        return Status::UserError(
-            "map key cannot be indeterminate: {}", mapKey.toString());
-      }
+      VELOX_USER_RETURN(
+          mapKey.containsNull(),
+          "map key cannot be indeterminate: {}",
+          mapKey.toString());
 
       auto result = keyValuesMap_.insert({mapKey, {}});
       result.first->second.push_back(value);

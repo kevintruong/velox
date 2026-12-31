@@ -182,6 +182,7 @@ struct MapSubsetFunction {
 
     searchKeys_.clear();
     for (const auto& key : keys.skipNulls()) {
+      VELOX_USER_CHECK(!key.containsNull(), "map key cannot be indeterminate");
       searchKeys_.emplace(key);
     }
 
@@ -216,7 +217,7 @@ struct MapSubsetFunction {
   folly::F14FastSet<
       exec::GenericView,
       std::hash<exec::GenericView>,
-      exec::GenericViewEqualsNullAsIndeterminate>
+      exec::GenericViewEqualsNullAsValue>
       searchKeys_;
 };
 
