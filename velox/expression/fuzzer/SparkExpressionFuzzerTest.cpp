@@ -50,6 +50,7 @@ DEFINE_int64(
 using facebook::velox::fuzzer::ArgValuesGenerator;
 using facebook::velox::fuzzer::FuzzerRunner;
 using facebook::velox::fuzzer::LevenshteinArgValuesGenerator;
+using facebook::velox::fuzzer::LikeArgValuesGenerator;
 using facebook::velox::fuzzer::RegexArgValuesGenerator;
 
 int main(int argc, char** argv) {
@@ -149,12 +150,15 @@ int main(int argc, char** argv) {
           {"try_make_timestamp_ntz",
            std::make_shared<MakeTimestampArgTypesGenerator>()}};
 
-  auto regexGenerator = std::make_shared<RegexArgValuesGenerator>(
-      facebook::velox::core::QueryConfig(queryConfigs)
-          .exprMaxCompiledRegexes());
+  const auto maxCompiledRegexes =
+      facebook::velox::core::QueryConfig(queryConfigs).exprMaxCompiledRegexes();
+  auto regexGenerator =
+      std::make_shared<RegexArgValuesGenerator>(maxCompiledRegexes);
   std::unordered_map<std::string, std::shared_ptr<ArgValuesGenerator>>
       argValuesGenerators = {
           {"levenshtein", std::make_shared<LevenshteinArgValuesGenerator>()},
+          {"like",
+           std::make_shared<LikeArgValuesGenerator>(maxCompiledRegexes)},
           {"regexp_instr", regexGenerator},
           {"regexp_replace", regexGenerator}};
 
