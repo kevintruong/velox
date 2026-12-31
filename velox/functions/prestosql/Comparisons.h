@@ -164,15 +164,9 @@ struct BetweenFunction {
   template <typename T>
   VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE void
   call(bool& result, const T& value, const T& low, const T& high) {
-    if constexpr (std::is_floating_point_v<T>) {
-      result =
-          util::floating_point::NaNAwareGreaterThanEqual<T>{}(value, low) &&
-          util::floating_point::NaNAwareLessThanEqual<T>{}(value, high);
-    } else if constexpr (detail::ComparableView<T>) {
-      result = detail::compareForOrdering(value, low) >= 0 &&
-          detail::compareForOrdering(value, high) <= 0;
-    } else {
-      result = value >= low && value <= high;
+    GteFunction<TExec>().call(result, value, low);
+    if (result) {
+      LteFunction<TExec>().call(result, value, high);
     }
   }
 };
