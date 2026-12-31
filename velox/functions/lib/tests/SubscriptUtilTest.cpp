@@ -15,6 +15,7 @@
  */
 
 #include "velox/functions/lib/SubscriptUtil.h"
+#include "velox/common/base/tests/GTestUtils.h"
 #include "velox/functions/prestosql/tests/utils/FunctionBaseTest.h"
 
 using facebook::velox::test::assertEqualVectors;
@@ -30,6 +31,13 @@ using NullOnZeroSubscript = SubscriptImpl<
     /*allowOutOfBound=*/true,
     /*indexStartsAtOne=*/true>;
 
+// 0-based, throws for negative and out of bound indices.
+using ThrowingSubscript = SubscriptImpl<
+    /*allowNegativeIndices=*/false,
+    /*nullOnIndicesBelowStart=*/false,
+    /*allowOutOfBound=*/false,
+    /*indexStartsAtOne=*/false>;
+
 class SubscriptUtilTest : public functions::test::FunctionBaseTest {
  protected:
   static void SetUpTestCase() {
@@ -38,6 +46,10 @@ class SubscriptUtilTest : public functions::test::FunctionBaseTest {
         "null_on_zero_subscript",
         NullOnZeroSubscript::signatures(),
         std::make_unique<NullOnZeroSubscript>(false));
+    exec::registerVectorFunction(
+        "throwing_subscript",
+        ThrowingSubscript::signatures(),
+        std::make_unique<ThrowingSubscript>(false));
   }
 
   void testExpression(
@@ -96,6 +108,20 @@ TEST_F(SubscriptUtilTest, nullOnZero) {
         {empty},
         makeNullableFlatVector<int64_t>({std::nullopt}));
   }
+}
+
+TEST_F(SubscriptUtilTest, defaultErrorCode) {
+  auto input = makeRowVector({makeArrayVector<int64_t>({{10, 11, 12}})});
+
+  // Without an error code, the index errors have the default code.
+  VELOX_ASSERT_USER_THROW_CODE(
+      evaluate("throwing_subscript(c0, -1)", input),
+      error_code::kInvalidArgument,
+      "Array subscript index cannot be negative, Index: -1");
+  VELOX_ASSERT_USER_THROW_CODE(
+      evaluate("throwing_subscript(c0, 3)", input),
+      error_code::kInvalidArgument,
+      "Array subscript index out of bounds, Index: 3 Array size: 3");
 }
 
 } // namespace

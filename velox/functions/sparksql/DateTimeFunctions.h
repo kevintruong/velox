@@ -79,15 +79,12 @@ inline Status checkTimestampOverflow(
   if (!__builtin_mul_overflow(value, microsPerUnit, &micros)) [[likely]] {
     return Status::OK();
   }
-  if (threadSkipErrorDetails()) {
-    return Status::UserError();
-  }
-  return Status::UserError(
-             "Datetime operation overflow: create a TIMESTAMP from {}L {} "
-             "since the epoch",
-             value,
-             unit)
-      .withErrorCode(std::string(spark_error_code::kDatetimeOverflow));
+  return SPARK_USER_ERROR(
+      kDatetimeOverflow,
+      "Datetime operation overflow: create a TIMESTAMP from {}L {} "
+      "since the epoch",
+      value,
+      unit);
 }
 } // namespace detail
 
@@ -795,12 +792,13 @@ struct AddMonthsFunction {
       VELOX_USER_FAIL(expected.error().message());
     }
     int64_t daysSinceEpoch = expected.value();
-    VELOX_USER_CHECK_EQ(
-        daysSinceEpoch,
-        (int32_t)daysSinceEpoch,
-        "Integer overflow in add_months({}, {})",
-        DATE()->toString(date),
-        numMonths);
+    if (daysSinceEpoch != static_cast<int32_t>(daysSinceEpoch)) [[unlikely]] {
+      SPARK_USER_FAIL(
+          kArithmeticOverflow,
+          "Integer overflow in add_months({}, {})",
+          DATE()->toString(date),
+          numMonths);
+    }
     result = daysSinceEpoch;
   }
 };

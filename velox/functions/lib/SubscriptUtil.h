@@ -17,6 +17,7 @@
 #pragma once
 
 #include <memory>
+#include <string_view>
 #include "velox/expression/ComplexViewTypes.h"
 #include "velox/expression/Expr.h"
 #include "velox/expression/VectorFunction.h"
@@ -218,6 +219,10 @@ class MapSubscript {
 /// - allowOutOfBound: if allowed, returns NULL for out of bound accesses; if
 ///   false, throws an exception.
 /// - indexStartsAtOne: whether indices start at zero or one.
+///
+/// The optional 'errorCode' constructor argument, e.g.
+/// "SPARK:INVALID_ARRAY_INDEX", is attached to the errors for a negative or
+/// out-of-bounds array index. Empty means no code.
 template <
     bool allowNegativeIndices,
     bool nullOnIndicesBelowStart,
@@ -225,8 +230,9 @@ template <
     bool indexStartsAtOne>
 class SubscriptImpl : public exec::Subscript {
  public:
-  explicit SubscriptImpl(bool allowCaching)
-      : mapSubscript_(detail::MapSubscript(allowCaching)) {}
+  explicit SubscriptImpl(bool allowCaching, std::string_view errorCode = {})
+      : mapSubscript_(detail::MapSubscript(allowCaching)),
+        errorCode_(errorCode) {}
 
   void apply(
       const SelectivityVector& rows,
@@ -459,7 +465,7 @@ class SubscriptImpl : public exec::Subscript {
       } else {
         context.setStatus(
             row,
-            Status::UserError(
+            invalidIndexError(
                 "Array subscript index cannot be negative, Index: {}",
                 originalIndex));
         return -1;
@@ -474,7 +480,7 @@ class SubscriptImpl : public exec::Subscript {
       } else {
         context.setStatus(
             row,
-            Status::UserError(
+            invalidIndexError(
                 "Array subscript index out of bounds, Index: {} Array size: {}",
                 originalIndex,
                 arraySize));
@@ -488,7 +494,20 @@ class SubscriptImpl : public exec::Subscript {
   }
 
  private:
+  // Returns a user error with the message built from 'args' and 'errorCode_'
+  // attached. When error details are skipped, e.g. under TRY, neither the
+  // message nor the code is attached.
+  template <typename... Args>
+  Status invalidIndexError(Args&&... args) const {
+    if (threadSkipErrorDetails()) {
+      return Status::UserError();
+    }
+    return Status::UserError(std::forward<Args>(args)...)
+        .withErrorCode(errorCode_);
+  }
+
   detail::MapSubscript mapSubscript_;
+  const std::string errorCode_;
 };
 
 } // namespace facebook::velox::functions

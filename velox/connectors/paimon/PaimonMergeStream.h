@@ -21,6 +21,7 @@
 #include "velox/connectors/paimon/PaimonRowKind.h"
 #include "velox/connectors/paimon/PaimonTableHandle.h"
 #include "velox/vector/ComplexVector.h"
+#include "velox/vector/FlatVector.h"
 #include "velox/vector/SimpleVector.h"
 
 namespace facebook::velox::connector::paimon {
@@ -65,17 +66,28 @@ struct PaimonMergeLayout {
 /// deleted by the deletion vector of the file.
 class PaimonMergeStream final : public MergeStream {
  public:
-  /// 'dataFile' must outlive the stream. 'reader' reads the columns of
-  /// 'layout' from the file. 'deletionVectorReader' is null if the file has no
-  /// deletion vector. Fails if the file does not have the number of rows its
-  /// metadata counts.
+  /// Name of the column of the positions of the rows in the file, which a
+  /// reader with filters returns after the columns of the layout.
+  static constexpr std::string_view kRowNumberColumn{"$paimon_row_number"};
+
+  /// 'reader' reads the columns of 'layout' from 'dataFile'. If 'filtered', it
+  /// returns only the rows that pass its filters, with the kRowNumberColumn
+  /// column after the columns of 'layout'. 'deletionVectorReader' is null if
+  /// the file has no deletion vector. 'runtimeStats' receives the reader stats
+  /// at the end of the file. 'dataFile' and 'runtimeStats' must outlive the
+  /// stream.
+  ///
+  /// Fails on a row past the number of rows that the metadata of the file
+  /// counts, and, unless 'filtered', on a file with fewer rows.
   PaimonMergeStream(
       size_t fileIndex,
       const PaimonDataFile& dataFile,
       std::unique_ptr<connector::FileSplitReader> reader,
       std::unique_ptr<PaimonDeletionVectorReader> deletionVectorReader,
       std::shared_ptr<const PaimonMergeLayout> layout,
+      bool filtered,
       uint64_t batchSize,
+      dwio::common::RuntimeStats& runtimeStats,
       memory::MemoryPool* pool);
 
   bool hasData() const override {
@@ -104,7 +116,7 @@ class PaimonMergeStream final : public MergeStream {
 
   /// Position of the current row in the file.
   uint64_t fileRow() const {
-    return batchStartRow_ + row_;
+    return fileRowAt(row_);
   }
 
   /// Batch of the current row. A read never reuses a batch that is still
@@ -134,6 +146,13 @@ class PaimonMergeStream final : public MergeStream {
   /// Returns true if the current row is a DELETE or UPDATE_BEFORE.
   bool isRetract() const;
 
+  /// Returns the number of rows that the reads of the file scanned and the
+  /// stream has moved past: those it returned, those the deletion vector
+  /// deletes and those the filters of the reads drop.
+  uint64_t numConsumedRows() const {
+    return numScannedRows_ - (numBatchRows_ - row_);
+  }
+
  private:
   // Compares the values at rows 'leftRow' of 'left' and 'rightRow' of
   // 'right', the values of flat vectors of one type, in ascending order.
@@ -154,12 +173,27 @@ class PaimonMergeStream final : public MergeStream {
     const int64_t* bigints{nullptr};
   };
 
+  // Returns the position in the file of row 'row' of batch_.
+  uint64_t fileRowAt(vector_size_t row) const {
+    return filtered_ ? rowNumbers_->valueAtFast(row)
+                     : numScannedRows_ - (numBatchRows_ - row);
+  }
+
   // Moves from row_ past deleted rows, reading batches as needed. Sets atEnd_
   // past the last row.
   void skipDeletedRows();
 
-  // Reads the next batch. Returns false at the end of the file.
+  // Reads the next batch that has a row, past those whose rows the filters of
+  // the read all drop. Returns false at the end of the file.
   bool loadBatch();
+
+  // Sets batch_ to the rows of 'output', a read that returned rows, and
+  // rowNumbers_ to their positions in the file if filtered_. Fails on a row
+  // past the number of rows that the metadata of the file counts.
+  void setBatch(const RowVectorPtr& output);
+
+  // Sets deletedRows_ to the rows of batch_ that the deletion vector deletes.
+  void readDeletedRows();
 
   // Position of the file in the split, which orders rows that tie.
   const size_t fileIndex_;
@@ -167,10 +201,15 @@ class PaimonMergeStream final : public MergeStream {
   const PaimonDataFile& dataFile_;
   // Reads the columns of 'layout_' from the file.
   const std::unique_ptr<connector::FileSplitReader> reader_;
-  // Layout of the rows 'reader_' returns, shared by the streams of a split.
+  // Layout of the rows of batch_, shared by the streams of a split.
   const std::shared_ptr<const PaimonMergeLayout> layout_;
-  // Maximum number of rows a read returns.
+  // True if 'reader_' returns only the rows that pass its filters, with their
+  // positions in the file.
+  const bool filtered_;
+  // Maximum number of rows a read scans.
   const uint64_t batchSize_;
+  // Receives the row reader stats of 'reader_' at the end of the file.
+  dwio::common::RuntimeStats& runtimeStats_;
   // Pool of the batches the reads return.
   memory::MemoryPool* const pool_;
   // CompareValues of each column that orders rows, or null for a type that
@@ -178,8 +217,8 @@ class PaimonMergeStream final : public MergeStream {
   const std::vector<CompareValues> compareValues_;
   // Reads the deletion vector of the file, or null if the file has none.
   const std::unique_ptr<PaimonDeletionVectorReader> deletionVectorReader_;
-  // Bitmap of the rows of batch_ the deletion vector deletes, valid if
-  // hasDeletedRows_.
+  // Bitmap of the rows the deletion vector deletes from the position of the
+  // first row of batch_ to that of its last, valid if hasDeletedRows_.
   const BufferPtr deletedRows_;
 
   // True if the deletion vector may delete rows of batch_.
@@ -187,8 +226,8 @@ class PaimonMergeStream final : public MergeStream {
 
   // Rows of the last read, or null past the end of the file.
   RowVectorPtr batch_;
-  // File position of the first row of batch_.
-  uint64_t batchStartRow_{0};
+  // Positions in the file of the rows of batch_, or null unless filtered_.
+  FlatVectorPtr<int64_t> rowNumbers_;
   // Number of rows in batch_.
   vector_size_t numBatchRows_{0};
   // Index of the current row in batch_.
@@ -200,6 +239,10 @@ class PaimonMergeStream final : public MergeStream {
   const int8_t* rawRowKinds_{nullptr};
   // True once the file has no row left that is not deleted.
   bool atEnd_{false};
+  // Number of rows that the reads of the file scanned, also those that their
+  // filters drop. Unless filtered_, this is the position in the file of the
+  // row after batch_.
+  uint64_t numScannedRows_{0};
 };
 
 } // namespace facebook::velox::connector::paimon
